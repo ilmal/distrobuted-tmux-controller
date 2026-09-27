@@ -1,6 +1,13 @@
 # dtc hub — central tmux fleet registry.
-# Applied on cn1. The token is applied separately (NOT stored in this repo):
-#   kubectl -n dtc create secret generic dtc-token --from-file=token=<path>
+# Applied on cn1. Tokens are applied separately (NOT stored in this repo — it
+# is PUBLIC; values go in via kubectl --from-file only):
+#   kubectl -n dtc create secret generic dtc-token \
+#     --from-file=token=<legacy-file> --from-file=cn1=<file> --from-file=main=<file>
+# Secret keys are credential identities (SEC-OHD-010): the hub loads every
+# file under /etc/dtc; `cn1`/`main` speak for exactly that machine (a
+# heartbeat claiming another host is 403'd), while `token` is the legacy
+# fleet-wide wildcard kept ONLY until imlal-laptop is re-tokened — revoke it
+# then by recreating the secret without that key.
 apiVersion: v1
 kind: Namespace
 metadata:
@@ -29,9 +36,9 @@ spec:
         kubernetes.io/hostname: cn1
       containers:
         - name: hub
-          image: localhost:5000/dtc-hub:0.4.3
+          image: localhost:5000/dtc-hub:0.5.0
           imagePullPolicy: IfNotPresent
-          args: ["hub", "--addr", "0.0.0.0:7331", "--data", "/data/state.json", "--token-file", "/etc/dtc/token"]
+          args: ["hub", "--addr", "0.0.0.0:7331", "--data", "/data/state.json", "--tokens-dir", "/etc/dtc"]
           ports:
             - containerPort: 7331
               hostPort: 7331

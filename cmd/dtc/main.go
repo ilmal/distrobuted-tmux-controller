@@ -12,6 +12,7 @@ package main
 
 import (
 	"fmt"
+	"log"
 	"os"
 	"os/exec"
 	"sort"
@@ -30,7 +31,7 @@ import (
 	"github.com/ilmal/distrobuted-tmux-controller/internal/tui"
 )
 
-const version = "0.1.0"
+const version = "0.5.0"
 
 func fatal(err error) {
 	fmt.Fprintln(os.Stderr, "dtc:", err)
@@ -505,6 +506,7 @@ func cmdHub(args []string) error {
 	data := ""
 	token := ""
 	tokenFile := ""
+	tokensDir := ""
 	for i := 0; i < len(args); i++ {
 		switch args[i] {
 		case "--addr":
@@ -519,7 +521,21 @@ func cmdHub(args []string) error {
 		case "--token-file":
 			i++
 			tokenFile = args[i]
+		case "--tokens-dir":
+			i++
+			tokensDir = args[i]
 		}
+	}
+	// SEC-OHD-010: --tokens-dir loads one credential per file, named for the
+	// machine it speaks for (`token` = the legacy fleet-wide wildcard). The
+	// single-token flags keep working and load as that wildcard.
+	var creds []hub.Credential
+	if tokensDir != "" {
+		loaded, err := hub.LoadCredentials(tokensDir)
+		if err != nil {
+			return err
+		}
+		creds = append(creds, loaded...)
 	}
 	if token == "" && tokenFile != "" {
 		b, err := os.ReadFile(tokenFile)
@@ -528,9 +544,23 @@ func cmdHub(args []string) error {
 		}
 		token = strings.TrimSpace(string(b))
 	}
-	if token == "" {
-		return fmt.Errorf("hub needs --token or --token-file")
+	if token != "" {
+		creds = append(creds, hub.Credential{Token: token, Identity: hub.IdentityAny})
 	}
+	if len(creds) == 0 {
+		return fmt.Errorf("hub needs --tokens-dir, --token or --token-file")
+	}
+	ids := make([]string, 0, len(creds))
+	wildcard := false
+	for _, c := range creds {
+		if c.Identity == hub.IdentityAny {
+			wildcard = true
+			continue
+		}
+		ids = append(ids, c.Identity)
+	}
+	// Log identities only, never token material.
+	log.Printf("hub credentials: per-machine %v, legacy wildcard: %v", ids, wildcard)
 	if data == "" {
 		data = "/var/lib/dtc/state.json"
 	}
@@ -541,7 +571,7 @@ func cmdHub(args []string) error {
 	if err != nil {
 		return err
 	}
-	srv := &hub.Server{Token: token, Store: store}
+	srv := &hub.Server{Tokens: creds, Store: store}
 	return srv.ListenAndServe(addr)
 }
 

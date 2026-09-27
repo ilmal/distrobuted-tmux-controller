@@ -1,17 +1,22 @@
 // Package hub is the central registry: agents push heartbeats, dashboards
-// pull fleet state. Auth is a single bearer token; the network edge is the
-// Tailscale interface, so the token mainly keeps casual LAN eyes out.
+// pull fleet state. Auth is a set of bearer tokens, one per machine; the
+// network edge is the Tailscale interface, so the tokens mainly keep casual
+// LAN eyes out and let the hub tell machines apart.
 package hub
 
 import (
 	"crypto/subtle"
 	"embed"
 	"encoding/json"
+	"fmt"
 	"html/template"
 	"log"
 	"net"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/ilmal/distrobuted-tmux-controller/internal/colors"
@@ -21,9 +26,63 @@ import (
 //go:embed page.html
 var pageFS embed.FS
 
+// IdentityAny marks a transition credential: the pre-0.5.0 fleet-wide token.
+// It authenticates every route and its heartbeats are attributed to whatever
+// host the caller claims — the old behavior. It exists only so machines not
+// yet re-tokened (the offline laptop) keep beating; revoke it once the last
+// one has its own named token.
+const IdentityAny = "*"
+
+// Credential is one accepted bearer token. A named credential speaks for
+// exactly that machine: heartbeats presenting it must claim the same Host.
+type Credential struct {
+	Token    string
+	Identity string // machine name, or IdentityAny for the legacy shared token
+}
+
 type Server struct {
-	Token string
-	Store *Store
+	Tokens []Credential
+	Store  *Store
+}
+
+// LoadCredentials reads a directory of token files as the hub's credential
+// set. The file NAME is the credential's identity: `cn1` holds the token that
+// speaks for cn1. `token` is the legacy fleet-wide token (IdentityAny) — kept
+// under its historical file name so existing secret/token layouts keep
+// working. Dot-prefixed and non-regular entries are skipped (secret volumes
+// mount through a `..data` symlink dir); empty files are skipped so a
+// half-written key never blanks the gate.
+func LoadCredentials(dir string) ([]Credential, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	var out []Credential
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), ".") {
+			continue
+		}
+		if info, err := e.Info(); err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		b, err := os.ReadFile(filepath.Join(dir, e.Name()))
+		if err != nil {
+			return nil, err
+		}
+		tok := strings.TrimSpace(string(b))
+		if tok == "" {
+			continue
+		}
+		id := e.Name()
+		if id == "token" {
+			id = IdentityAny
+		}
+		out = append(out, Credential{Token: tok, Identity: id})
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("no token files in %s", dir)
+	}
+	return out, nil
 }
 
 func (s *Server) Router() http.Handler {
@@ -35,7 +94,7 @@ func (s *Server) Router() http.Handler {
 	// and a tail of its live pane, and heartbeats let any caller forge or hide
 	// hosts. Both were outside s.auth; the agents already send the bearer.
 	mux.Handle("GET /{$}", s.auth(http.HandlerFunc(s.page)))
-	mux.Handle("POST /api/v1/heartbeat", s.auth(http.HandlerFunc(s.heartbeat)))
+	mux.Handle("POST /api/v1/heartbeat", s.authBeat(s.heartbeat))
 	mux.Handle("GET /api/v1/sessions", s.auth(http.HandlerFunc(s.sessions)))
 	mux.Handle("PATCH /api/v1/meta", s.auth(http.HandlerFunc(s.meta)))
 	mux.Handle("GET /api/v1/palette", s.auth(http.HandlerFunc(s.getPalette)))
@@ -61,7 +120,7 @@ func (s *Server) ListenAndServe(addr string) error {
 func (s *Server) auth(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !s.authorized(r) {
-			// The Basic challenge lets a browser open the status page with the
+			// The Basic challenge lets a browser open the status page with a
 			// fleet token as the password; API clients just send Bearer.
 			w.Header().Set("WWW-Authenticate", `Basic realm="dtc hub"`)
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
@@ -71,17 +130,52 @@ func (s *Server) auth(next http.Handler) http.Handler {
 	})
 }
 
-// authorized accepts the fleet token as `Authorization: Bearer` — what the dtc
-// CLI and the agents send — or as a Basic-auth password (any username), which
-// keeps the status page usable from a browser without dropping the token gate.
+// authBeat is auth for heartbeats: the handler needs to know WHICH token was
+// presented, because SEC-OHD-010 pins a named token to its machine.
+func (s *Server) authBeat(next func(http.ResponseWriter, *http.Request, Credential)) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cred, ok := s.credential(r)
+		if !ok {
+			w.Header().Set("WWW-Authenticate", `Basic realm="dtc hub"`)
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		next(w, r, cred)
+	})
+}
+
+// authorized accepts any valid fleet token as `Authorization: Bearer` — what
+// the dtc CLI and the agents send — or as a Basic-auth password (any
+// username), which keeps the status page usable from a browser without
+// dropping the token gate.
 func (s *Server) authorized(r *http.Request) bool {
+	_, ok := s.credential(r)
+	return ok
+}
+
+// credential resolves the presented token to its Credential. Every candidate
+// is compared in constant time and a match never short-circuits the loop, so
+// response timing does not reveal which entry matched (or how nearly).
+func (s *Server) credential(r *http.Request) (Credential, bool) {
 	if _, tok, ok := splitBearer(r.Header.Get("Authorization")); ok {
-		return subtle.ConstantTimeCompare([]byte(tok), []byte(s.Token)) == 1
+		return s.lookup(tok)
 	}
 	if _, pass, ok := r.BasicAuth(); ok {
-		return subtle.ConstantTimeCompare([]byte(pass), []byte(s.Token)) == 1
+		return s.lookup(pass)
 	}
-	return false
+	return Credential{}, false
+}
+
+func (s *Server) lookup(presented string) (Credential, bool) {
+	var found Credential
+	ok := false
+	for _, c := range s.Tokens {
+		if subtle.ConstantTimeCompare([]byte(presented), []byte(c.Token)) == 1 {
+			ok = true
+			found = c
+		}
+	}
+	return found, ok
 }
 
 func splitBearer(v string) (bool, string, bool) {
@@ -98,11 +192,21 @@ func writeJSON(w http.ResponseWriter, code int, v any) {
 	_ = json.NewEncoder(w).Encode(v)
 }
 
-func (s *Server) heartbeat(w http.ResponseWriter, r *http.Request) {
+func (s *Server) heartbeat(w http.ResponseWriter, r *http.Request, cred Credential) {
 	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 	var hb model.Heartbeat
 	if err := json.NewDecoder(r.Body).Decode(&hb); err != nil || hb.Host == "" {
 		http.Error(w, "bad heartbeat", http.StatusBadRequest)
+		return
+	}
+	// SEC-OHD-010: a named token speaks for exactly one machine, so the beat's
+	// Host must be that machine — anything else is a forged origin, not a
+	// misconfiguration. The legacy wildcard keeps the pre-0.5.0 behavior
+	// (accept the claimed host) until every enrolled machine is re-tokened.
+	if cred.Identity != IdentityAny && hb.Host != cred.Identity {
+		log.Printf("SEC-OHD-010: rejected heartbeat claiming host %q with a token for %q (from %s)",
+			hb.Host, cred.Identity, r.RemoteAddr)
+		http.Error(w, "host does not match token identity", http.StatusForbidden)
 		return
 	}
 	// SEC-OHD-003: bound the payload's shape as well as its byte size, so one

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -21,7 +22,25 @@ func testServer(t *testing.T) (*Server, *Store) {
 	if err != nil {
 		t.Fatalf("new store: %v", err)
 	}
-	return &Server{Token: "secret", Store: st}, st
+	// The legacy wildcard behaves exactly like the pre-0.5.0 single token,
+	// which is what most of this file's tests want.
+	return &Server{Tokens: []Credential{{Token: "secret", Identity: IdentityAny}}, Store: st}, st
+}
+
+// tokenSetServer is a hub with the SEC-OHD-010 shape: one named token per
+// machine plus the legacy wildcard.
+func tokenSetServer(t *testing.T) (*Server, *Store) {
+	t.Helper()
+	st, err := NewStore(filepath.Join(t.TempDir(), "fleet.json"))
+	if err != nil {
+		t.Fatalf("new store: %v", err)
+	}
+	s := &Server{Tokens: []Credential{
+		{Token: "cn1-tok", Identity: "cn1"},
+		{Token: "main-tok", Identity: "main"},
+		{Token: "legacy-tok", Identity: IdentityAny},
+	}, Store: st}
+	return s, st
 }
 
 func beat(host string, hidden bool, names ...string) model.Heartbeat {
@@ -102,6 +121,162 @@ func TestHeartbeatRequiresAuth(t *testing.T) {
 	s.Router().ServeHTTP(rec, req)
 	if rec.Code != http.StatusUnauthorized {
 		t.Fatalf("unauthenticated heartbeat got %d, want 401", rec.Code)
+	}
+}
+
+// ---- SEC-OHD-010: a token set, one credential per machine ----
+
+func beatReq(t *testing.T, token, host string, names ...string) *http.Request {
+	t.Helper()
+	body, _ := json.Marshal(beat(host, false, names...))
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/heartbeat", bytes.NewReader(body))
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", "application/json")
+	return req
+}
+
+// A named token is pinned to its machine: beats claiming another host are a
+// forged origin and must be refused without touching the store.
+func TestNamedTokenRejectsForeignHostHeartbeat(t *testing.T) {
+	s, st := tokenSetServer(t)
+	rec := httptest.NewRecorder()
+	s.Router().ServeHTTP(rec, beatReq(t, "cn1-tok", "main", "stealth"))
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("cn1's token beating as main got %d, want 403", rec.Code)
+	}
+	if len(st.Fleet()) != 0 {
+		t.Fatal("a rejected forged heartbeat must not change the store")
+	}
+	// The honest claim from the same token is accepted and stored under the
+	// machine the token speaks for.
+	rec = httptest.NewRecorder()
+	s.Router().ServeHTTP(rec, beatReq(t, "cn1-tok", "cn1", "build"))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("cn1's token beating as cn1 got %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+	if st.Hosts["cn1"] == nil || len(st.Hosts["cn1"].Sessions) != 1 {
+		t.Fatal("the honest named-token heartbeat was not stored")
+	}
+}
+
+// The legacy wildcard keeps the transition working: the still-un-re-tokened
+// machine beats under its own name with the old shared token.
+func TestLegacyTokenAcceptsAnyClaimedHost(t *testing.T) {
+	s, st := tokenSetServer(t)
+	rec := httptest.NewRecorder()
+	s.Router().ServeHTTP(rec, beatReq(t, "legacy-tok", "imlal-laptop", "ghostty-1"))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("legacy token beat got %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+	if st.Hosts["imlal-laptop"] == nil {
+		t.Fatal("legacy-token heartbeat was not stored")
+	}
+}
+
+// Unknown tokens get nothing anywhere.
+func TestUnknownTokenRejected(t *testing.T) {
+	s, _ := tokenSetServer(t)
+	for _, path := range []string{"/", "/api/v1/sessions"} {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.Header.Set("Authorization", "Bearer not-a-token")
+		rec := httptest.NewRecorder()
+		s.Router().ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("%s with an unknown token got %d, want 401", path, rec.Code)
+		}
+	}
+	rec := httptest.NewRecorder()
+	s.Router().ServeHTTP(rec, beatReq(t, "not-a-token", "cn1", "x"))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("unknown-token heartbeat got %d, want 401", rec.Code)
+	}
+}
+
+// Every machine's token can read the fleet and operate the dashboard endpoints
+// — uniqueness buys attribution and per-machine revocation, not scope.
+func TestNamedTokenReadsAndOperates(t *testing.T) {
+	s, st := tokenSetServer(t)
+	st.Heartbeat(beat("main", false, "watch"))
+	getWith := func(path string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.Header.Set("Authorization", "Bearer cn1-tok")
+		rec := httptest.NewRecorder()
+		s.Router().ServeHTTP(rec, req)
+		return rec
+	}
+	if rec := getWith("/"); rec.Code != http.StatusOK {
+		t.Fatalf("named-token page got %d, want 200", rec.Code)
+	}
+	if rec := getWith("/api/v1/sessions"); rec.Code != http.StatusOK {
+		t.Fatalf("named-token sessions got %d, want 200", rec.Code)
+	}
+	// Basic auth (browser path) works with a named token too.
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req.SetBasicAuth("nils", "main-tok")
+	rec := httptest.NewRecorder()
+	s.Router().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("named-token basic auth got %d, want 200", rec.Code)
+	}
+	body, _ := json.Marshal(model.MetaPatch{Host: "main", Name: "watch", Color: str("blue")})
+	req = httptest.NewRequest(http.MethodPatch, "/api/v1/meta", bytes.NewReader(body))
+	req.Header.Set("Authorization", "Bearer cn1-tok")
+	req.Header.Set("Content-Type", "application/json")
+	rec = httptest.NewRecorder()
+	s.Router().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("named-token meta got %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+	if got := st.Hosts["main"].Sessions[0].Color; got != "blue" {
+		t.Fatalf("meta via a named token did not apply: color=%q", got)
+	}
+}
+
+// LoadCredentials turns a directory of token files into the credential set:
+// the file name is the identity, `token` is the legacy wildcard, and dot
+// dirs / empty files never take the gate down.
+func TestLoadCredentials(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name, content string) {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("token", "legacy-tok\n")
+	write("cn1", "cn1-tok")
+	write("main", "main-tok")
+	write("empty", "   \n")
+	if err := os.Mkdir(filepath.Join(dir, "..data"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	write("..data/stash", "nope") // secret volumes mount through ..data
+	creds, err := LoadCredentials(dir)
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	got := map[string]string{}
+	for _, c := range creds {
+		got[c.Identity] = c.Token
+	}
+	want := map[string]string{
+		IdentityAny: "legacy-tok",
+		"cn1":       "cn1-tok",
+		"main":      "main-tok",
+	}
+	if len(got) != len(want) {
+		t.Fatalf("loaded %+v, want exactly %v", got, want)
+	}
+	for id, tok := range want {
+		if got[id] != tok {
+			t.Fatalf("identity %q = %q, want a token ending %q", id, got[id], tok[len(tok)-4:])
+		}
+	}
+}
+
+// An empty tokens directory is a startup error, never an open hub.
+func TestLoadCredentialsRejectsEmptyDir(t *testing.T) {
+	if _, err := LoadCredentials(t.TempDir()); err == nil {
+		t.Fatal("an empty tokens dir must not load")
 	}
 }
 
