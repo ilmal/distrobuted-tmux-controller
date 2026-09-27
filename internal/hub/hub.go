@@ -31,7 +31,10 @@ func (s *Server) Router() http.Handler {
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		w.Write([]byte("ok\n"))
 	})
-	mux.HandleFunc("GET /{$}", s.page)
+	// SEC-OHD-001/002 (2026-09-26): the fleet page renders every session name
+	// and a tail of its live pane, and heartbeats let any caller forge or hide
+	// hosts. Both were outside s.auth; the agents already send the bearer.
+	mux.Handle("GET /{$}", s.auth(http.HandlerFunc(s.page)))
 	mux.Handle("POST /api/v1/heartbeat", s.auth(http.HandlerFunc(s.heartbeat)))
 	mux.Handle("GET /api/v1/sessions", s.auth(http.HandlerFunc(s.sessions)))
 	mux.Handle("PATCH /api/v1/meta", s.auth(http.HandlerFunc(s.meta)))
@@ -57,13 +60,28 @@ func (s *Server) ListenAndServe(addr string) error {
 
 func (s *Server) auth(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, tok, _ := splitBearer(r.Header.Get("Authorization"))
-		if tok == "" || subtle.ConstantTimeCompare([]byte(tok), []byte(s.Token)) != 1 {
+		if !s.authorized(r) {
+			// The Basic challenge lets a browser open the status page with the
+			// fleet token as the password; API clients just send Bearer.
+			w.Header().Set("WWW-Authenticate", `Basic realm="dtc hub"`)
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+// authorized accepts the fleet token as `Authorization: Bearer` — what the dtc
+// CLI and the agents send — or as a Basic-auth password (any username), which
+// keeps the status page usable from a browser without dropping the token gate.
+func (s *Server) authorized(r *http.Request) bool {
+	if _, tok, ok := splitBearer(r.Header.Get("Authorization")); ok {
+		return subtle.ConstantTimeCompare([]byte(tok), []byte(s.Token)) == 1
+	}
+	if _, pass, ok := r.BasicAuth(); ok {
+		return subtle.ConstantTimeCompare([]byte(pass), []byte(s.Token)) == 1
+	}
+	return false
 }
 
 func splitBearer(v string) (bool, string, bool) {
@@ -85,6 +103,16 @@ func (s *Server) heartbeat(w http.ResponseWriter, r *http.Request) {
 	var hb model.Heartbeat
 	if err := json.NewDecoder(r.Body).Decode(&hb); err != nil || hb.Host == "" {
 		http.Error(w, "bad heartbeat", http.StatusBadRequest)
+		return
+	}
+	// SEC-OHD-003: bound the payload's shape as well as its byte size, so one
+	// request cannot park unbounded entries in the store.
+	if len(hb.Host) > maxHostNameLen {
+		http.Error(w, "host name too long", http.StatusBadRequest)
+		return
+	}
+	if len(hb.Sessions) > maxSessionsPerHost {
+		http.Error(w, "too many sessions", http.StatusBadRequest)
 		return
 	}
 	s.Store.Heartbeat(hb)

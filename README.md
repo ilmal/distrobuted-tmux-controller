@@ -38,8 +38,14 @@ preview snippet, a color, a tag.
 Everything machine-specific lives in **gitignored per-machine files** —
 `~/.config/dtc/config.toml` + `token`. The repo contains only placeholders
 (`config.example.toml`). Auth is a single bearer token shared by the fleet;
-the hub listens on the Tailscale interface, so the token is a second layer,
-not the only one.
+**every route requires it** — heartbeats, the API, and the status page (`/`)
+alike. Agents and the CLI send `Authorization: Bearer`; a browser can open the
+status page with HTTP Basic auth (any username, the token as the password).
+The token is a second layer, not the only one: the hub listens on the
+Tailscale interface, and a NetworkPolicy scopes cluster access to the
+tailnet/node subnets. Heartbeat-grown state is capped (distinct hosts, sessions
+per host, stale-host pruning) so no caller can grow the hub's state file
+without limit.
 
 ## Install a machine
 

@@ -20,6 +20,22 @@ var ErrNotFound = errors.New("session not found")
 // without limit.
 const maxOrderItems = 2000
 
+// Bounds on heartbeat-grown state (SEC-OHD-003): state.json is rewritten on
+// every heartbeat, so the store must not grow with it. The fleet is a handful
+// of machines, so these caps sit far above any real size — they exist so even
+// a token holder running a hostile or buggy agent cannot exhaust cn1's disk.
+const (
+	// maxHosts caps distinct hosts; creating one beyond it evicts the
+	// least-recently-seen host.
+	maxHosts = 32
+	// maxSessionsPerHost caps the sessions one heartbeat may report.
+	maxSessionsPerHost = 512
+	// maxHostNameLen caps the Host field of a heartbeat.
+	maxHostNameLen = 128
+	// hostTTL is how long a host stays in the store after its last heartbeat.
+	hostTTL = 7 * 24 * time.Hour
+)
+
 // Store is the fleet state: one JSON file, atomic rename writes. Fleet scale
 // (a handful of hosts, tens of sessions) makes a real database unnecessary.
 type Store struct {
@@ -85,8 +101,27 @@ func (s *Store) Heartbeat(hb model.Heartbeat) {
 	defer s.mu.Unlock()
 	now := time.Now()
 
+	// SEC-OHD-003: prune hosts unseen for hostTTL, then cap distinct hosts by
+	// evicting the least-recently-seen one, so the store cannot grow without
+	// limit no matter what a (token-holding) caller reports.
+	for name, h := range s.Hosts {
+		if now.Sub(h.LastSeen) > hostTTL {
+			delete(s.Hosts, name)
+		}
+	}
 	h, ok := s.Hosts[hb.Host]
 	if !ok {
+		if len(s.Hosts) >= maxHosts {
+			oldest, oldestSeen := "", time.Time{}
+			for name, h := range s.Hosts {
+				if oldest == "" || h.LastSeen.Before(oldestSeen) {
+					oldest, oldestSeen = name, h.LastSeen
+				}
+			}
+			if oldest != "" {
+				delete(s.Hosts, oldest)
+			}
+		}
 		h = &model.Host{Name: hb.Host}
 		s.Hosts[hb.Host] = h
 	}

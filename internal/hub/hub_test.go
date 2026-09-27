@@ -1,7 +1,9 @@
 package hub
 
 import (
+	"bytes"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -37,12 +39,22 @@ func get(t *testing.T, h http.Handler, path string) *httptest.ResponseRecorder {
 	return rec
 }
 
+// getAuth is get with the fleet token: the page (like the API) is token-gated.
+func getAuth(t *testing.T, h http.Handler, path string) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodGet, path, nil)
+	req.Header.Set("Authorization", "Bearer secret")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	return rec
+}
+
 func TestPageHidesClientMachine(t *testing.T) {
 	s, st := testServer(t)
 	st.Heartbeat(beat("cn1", false, "build", "logs"))
 	st.Heartbeat(beat("laptop", true, "ghostty-1", "ghostty-2", "ghostty-3"))
 
-	body := get(t, s.Router(), "/").Body.String()
+	body := getAuth(t, s.Router(), "/").Body.String()
 	for _, leak := range []string{"ghostty-1", "ghostty-2", "ghostty-3"} {
 		if strings.Contains(body, leak) {
 			t.Fatalf("client session %q leaked onto the hub page", leak)
@@ -61,7 +73,7 @@ func TestPageRevealsWithAllParam(t *testing.T) {
 	st.Heartbeat(beat("cn1", false, "build"))
 	st.Heartbeat(beat("laptop", true, "ghostty-1"))
 
-	body := get(t, s.Router(), "/?all=1").Body.String()
+	body := getAuth(t, s.Router(), "/?all=1").Body.String()
 	if !strings.Contains(body, "ghostty-1") {
 		t.Fatal("?all=1 should reveal client sessions")
 	}
@@ -90,6 +102,100 @@ func TestHeartbeatRequiresAuth(t *testing.T) {
 	s.Router().ServeHTTP(rec, req)
 	if rec.Code != http.StatusUnauthorized {
 		t.Fatalf("unauthenticated heartbeat got %d, want 401", rec.Code)
+	}
+}
+
+// SEC-OHD-002: the status page renders session names and pane previews, so it
+// sits behind the same token as the API.
+func TestPageRequiresAuth(t *testing.T) {
+	s, st := testServer(t)
+	st.Heartbeat(beat("cn1", false, "build"))
+	if rec := get(t, s.Router(), "/"); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated page got %d, want 401", rec.Code)
+	}
+	if rec := get(t, s.Router(), "/?all=1"); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("?all=1 must not bypass the token, got %d", rec.Code)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req.Header.Set("Authorization", "Bearer secret")
+	rec := httptest.NewRecorder()
+	s.Router().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("bearer-authenticated page got %d, want 200", rec.Code)
+	}
+}
+
+// Browsers cannot send an Authorization: Bearer header; the Basic challenge
+// (any username, the fleet token as password) keeps the page usable without
+// dropping the gate.
+func TestPageBasicAuth(t *testing.T) {
+	s, _ := testServer(t)
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req.SetBasicAuth("operator", "secret")
+	rec := httptest.NewRecorder()
+	s.Router().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("basic-auth page got %d, want 200", rec.Code)
+	}
+	req = httptest.NewRequest(http.MethodGet, "/", nil)
+	req.SetBasicAuth("operator", "wrong")
+	rec = httptest.NewRecorder()
+	s.Router().ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("wrong basic password got %d, want 401", rec.Code)
+	}
+}
+
+// SEC-OHD-003: a heartbeat naming more than maxSessionsPerHost sessions is
+// rejected before it reaches the store.
+func TestHeartbeatRejectsOversizeSessionList(t *testing.T) {
+	s, st := testServer(t)
+	hb := beat("evil", false)
+	for i := 0; i <= maxSessionsPerHost; i++ {
+		hb.Sessions = append(hb.Sessions, model.Session{Name: fmt.Sprintf("s%d", i)})
+	}
+	body, _ := json.Marshal(hb)
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/heartbeat", bytes.NewReader(body))
+	req.Header.Set("Authorization", "Bearer secret")
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	s.Router().ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("oversize heartbeat got %d, want 400", rec.Code)
+	}
+	if len(st.Fleet()) != 0 {
+		t.Fatal("a rejected heartbeat must not change the store")
+	}
+}
+
+// SEC-OHD-003: hosts unseen for hostTTL are pruned on the next heartbeat.
+func TestHeartbeatPrunesStaleHosts(t *testing.T) {
+	_, st := testServer(t)
+	st.Heartbeat(beat("old", false, "x"))
+	st.Hosts["old"].LastSeen = time.Now().Add(-8 * 24 * time.Hour)
+	st.Heartbeat(beat("cn1", false, "build"))
+	if st.Hosts["old"] != nil {
+		t.Fatal("a host unseen past hostTTL was kept")
+	}
+	if st.Hosts["cn1"] == nil {
+		t.Fatal("the fresh heartbeat's host is missing")
+	}
+}
+
+// SEC-OHD-003: distinct hosts are capped by evicting the least-recently-seen.
+func TestHeartbeatCapsDistinctHosts(t *testing.T) {
+	_, st := testServer(t)
+	for i := 0; i < maxHosts+1; i++ {
+		st.Heartbeat(beat(fmt.Sprintf("h%02d", i), false, "s"))
+	}
+	if len(st.Hosts) != maxHosts {
+		t.Fatalf("store holds %d hosts, want the cap %d", len(st.Hosts), maxHosts)
+	}
+	if st.Hosts["h00"] != nil {
+		t.Fatal("the least-recently-seen host should have been evicted")
+	}
+	if st.Hosts[fmt.Sprintf("h%02d", maxHosts)] == nil {
+		t.Fatal("the newest host should have been kept")
 	}
 }
 

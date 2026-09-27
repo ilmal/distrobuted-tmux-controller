@@ -29,7 +29,7 @@ spec:
         kubernetes.io/hostname: cn1
       containers:
         - name: hub
-          image: localhost:5000/dtc-hub:latest
+          image: localhost:5000/dtc-hub:0.4.3
           imagePullPolicy: IfNotPresent
           args: ["hub", "--addr", "0.0.0.0:7331", "--data", "/data/state.json", "--token-file", "/etc/dtc/token"]
           ports:
@@ -62,3 +62,19 @@ spec:
         - name: token
           secret:
             secretName: dtc-token
+
+---
+# SEC-OHD-001/002: the hub binds 0.0.0.0 for its hostPort, so scope who may
+# reach it to the tailnet, the node, and its own namespace.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: dtc-hub-ingress, namespace: dtc}
+spec:
+  podSelector: {matchLabels: {app: dtc-hub}}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - ipBlock: {cidr: 100.64.0.0/24}
+        - ipBlock: {cidr: 192.168.3.0/24}
+        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: dtc}}
+      ports: [{protocol: TCP, port: 7331}]
