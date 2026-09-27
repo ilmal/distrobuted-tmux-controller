@@ -273,6 +273,42 @@ func TestLoadCredentials(t *testing.T) {
 	}
 }
 
+// The same directory as a kubelet secret volume lays it out: each key is a
+// symlink through ..data. Every key must still load (os.Stat, not lstat).
+func TestLoadCredentialsSecretVolumeLayout(t *testing.T) {
+	dir := t.TempDir()
+	stamp := filepath.Join(dir, "..2026_09_27_00_00_00.000000000")
+	if err := os.Mkdir(stamp, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	keys := map[string]string{"token": "legacy-tok\n", "cn1": "cn1-tok", "main": "main-tok"}
+	for name, tok := range keys {
+		if err := os.WriteFile(filepath.Join(stamp, name), []byte(tok), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(filepath.Base(stamp)+"/"+name, filepath.Join(dir, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(filepath.Base(stamp), filepath.Join(dir, "..data")); err != nil {
+		t.Fatal(err)
+	}
+	creds, err := LoadCredentials(dir)
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if len(creds) != len(keys) {
+		t.Fatalf("loaded %d credentials from the secret-volume layout, want %d: %+v", len(creds), len(keys), creds)
+	}
+	byID := map[string]string{}
+	for _, c := range creds {
+		byID[c.Identity] = c.Token
+	}
+	if byID["cn1"] != "cn1-tok" || byID[IdentityAny] != "legacy-tok" {
+		t.Fatalf("symlinked keys did not resolve: %+v", byID)
+	}
+}
+
 // An empty tokens directory is a startup error, never an open hub.
 func TestLoadCredentialsRejectsEmptyDir(t *testing.T) {
 	if _, err := LoadCredentials(t.TempDir()); err == nil {

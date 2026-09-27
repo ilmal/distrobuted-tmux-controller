@@ -62,7 +62,10 @@ func LoadCredentials(dir string) ([]Credential, error) {
 		if strings.HasPrefix(e.Name(), ".") {
 			continue
 		}
-		if info, err := e.Info(); err != nil || !info.Mode().IsRegular() {
+		// os.Stat, not DirEntry.Info: kubelet projects secret keys as
+		// symlinks (name -> ..data/name), and Info lstat's the link itself.
+		info, err := os.Stat(filepath.Join(dir, e.Name()))
+		if err != nil || !info.Mode().IsRegular() {
 			continue
 		}
 		b, err := os.ReadFile(filepath.Join(dir, e.Name()))
