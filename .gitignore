@@ -13,3 +13,6 @@ dist/
 # runtime state
 state.json
 *.log
+
+# the site deploy (k8s, cloudflare tunnel, DNS) is private: never in the public repo
+/deploy/private/
