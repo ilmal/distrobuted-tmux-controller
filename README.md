@@ -1,250 +1,200 @@
-# dtc — distributed tmux controller
+<p align="center">
+  <img src="https://api.iconify.design/mdi:view-dashboard-outline.svg?color=%238b5cf6" width="88" height="88" alt="dtc logo">
+</p>
 
-One dashboard for every tmux session across a Tailscale fleet. Sessions on any
-machine show up everywhere: name, host, attached state, activity, a live
-preview snippet, a color, a tag.
+<h1 align="center">dtc — distributed tmux controller</h1>
+
+<p align="center">
+  <b>One dashboard for every tmux session on your fleet.</b><br>
+  Sessions on any machine show up everywhere — name, host, attached state,<br>
+  activity, a live preview, a color, a tag — and you attach with one keystroke.
+</p>
+
+<p align="center">
+  <a href="#quick-start"><b>Quick start →</b></a>
+  &nbsp;·&nbsp;
+  <a href="#architecture">Architecture</a>
+  &nbsp;·&nbsp;
+  <a href="#the-dashboard">The dashboard</a>
+  &nbsp;·&nbsp;
+  <a href="#api">API</a>
+</p>
+
+<p align="center">
+  <img alt="Go" src="https://img.shields.io/badge/go-1.27-00add8?logo=go&logoColor=white">
+  <img alt="tmux" src="https://img.shields.io/badge/tmux-3.2%2B-1bb91f?logo=tmux&logoColor=white">
+  <img alt="Tailscale" src="https://img.shields.io/badge/tailscale-fleet-242424?logo=tailscale&logoColor=white">
+  <img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue">
+</p>
 
 ```
 🧭 dtc — tmux fleet  · hub ok · refreshed now ago
 34 sessions · 5 attached · sort: color
 ●  SESSION                HOST          ATT  ACT   TAG         PREVIEW
-🔵 k8s                    node1            ·  2h                ...
+🔵 api                    node1           ·  2h    infra       go test ./...
+🟢 logs                   node1         ✓  11h                tail -f app.log
+🔴 shell                  laptop          ·  5m                ~/src/proj
 ```
+
+You run many terminals across many machines. dtc gives you one place to see
+them all, colour and tag them into groups, preview any one, and open a whole
+group as tabs in a single window — from anywhere on the fleet.
+
+## Quick start
+
+```bash
+git clone https://github.com/ilmal/distrobuted-tmux-controller
+cd distrobuted-tmux-controller
+go build -o dtc ./cmd/dtc
+./install.sh http://<hub-host>:7331 <token>   # binary, config, agent, tmux titles
+```
+
+`install.sh` writes the real hub URL and token only to `~/.config/dtc/` (mode
+600), never prints them, and never touches the repo. Run it **on each machine**
+you want in the fleet. Then just run `dtc`.
+
+Run the hub once, anywhere reachable by the fleet (a box with a hostPort, or
+the k8s manifest in `deploy/`):
+
+```bash
+dtc hub --addr 0.0.0.0:7331 --data /var/lib/dtc/state.json --tokens-dir /etc/dtc
+```
+
+`dtc <TAB>` completes fleet session names (`dtc api`, `dtc logs<tab>` …).
 
 ## Architecture
 
 ```
- laptop ──agent──┐                     ┌──HTML page── phone/browser
- main   ──agent──┼── heartbeat ──▶ hub (k8s on node1, JSON state)
- node1    ──agent──┘   every 30s       └──/api/v1/*── dtc TUI / ls / attach
+ node1  ──agent──┐                     ┌── HTTP page ── phone / browser
+ node2  ──agent──┼── heartbeat ──▶ hub ┤
+ laptop ──agent──┘   every 30s         └── /api/v1/* ── dtc TUI · ls · attach
                                           │
                                           └─ ssh (or local tmux) for
                                              attach · preview · mutations
 ```
 
-- **hub** (`dtc hub`) — the single source of *current fleet state*. Tiny Go
-  HTTP service + one JSON file. Deployed on k8s with a hostPort, reachable at
-  `http://<hub-host>:7331`. Also serves a zero-JS status page at `/`.
-- **agent** (`dtc agent`) — runs on every machine (systemd user service).
-  Every 30s it reads local tmux and posts a heartbeat. It also keeps a
-  `@dtc-title` user option in sync so tmux sets the terminal tab title to
-  `<color emoji> <session name>`.
-- **dashboard** (`dtc`) — bubbletea TUI. Reads the hub for fleet state,
-  performs actions over ssh (or local tmux), then kicks the host's agent for
-  an instant re-sync. Falls back to a local-only view if the hub is down.
+Three roles in one binary:
 
-## Security model (public repo)
+- **hub** (`dtc hub`) — the single source of *current fleet state*. A small Go
+  HTTP service and one JSON file. Serves a zero-JS status page at `/`.
+- **agent** (`dtc agent`) — runs on every machine (systemd user unit). Every
+  30 s it reads local tmux and posts a heartbeat. It also keeps a
+  `@dtc-title` tmux user option in sync, so the terminal tab reads
+  `<color emoji> <session>`.
+- **dashboard** (`dtc`) — a [bubbletea](https://github.com/charmbracelet/bubbletea)
+  TUI. Reads the hub for fleet state, performs actions over ssh (or local
+  tmux), then kicks the host's agent for an instant re-sync. Falls back to a
+  local-only view if the hub is unreachable.
 
-Everything machine-specific lives in **gitignored per-machine files** —
-`~/.config/dtc/config.toml` + `token`. The repo contains only placeholders
-(`config.example.toml`). Auth is a **set of bearer tokens, one per machine**
-(hub 0.5.0, SEC-OHD-010): the hub loads a directory of token files, the file
-name being the machine it speaks for, and a heartbeat presenting a named
-token must claim that same host — anything else is rejected as a forged
-origin, so the hub can always tell which machine is calling. The pre-0.5.0
-fleet-wide token is still accepted as a wildcard credential during the
-rollout, until every enrolled machine carries its own token; **it must be
-revoked once the last machine is re-tokened.** Every route requires a valid
-token — heartbeats, the API, and the status page (`/`) alike. Agents and the
-CLI send `Authorization: Bearer`; a browser can open the status page with
-HTTP Basic auth (any username, a token as the password). Tokens are a second
-layer, not the only one: the hub listens on the Tailscale interface, and a
-NetworkPolicy scopes cluster access to the tailnet/node subnets.
-Heartbeat-grown state is capped (distinct hosts, sessions per host,
-stale-host pruning) so no caller can grow the hub's state file without limit.
+Nothing but the hub's URL, a token and per-host ssh aliases is machine-local —
+and all of that lives in a **gitignored** `~/.config/dtc/config.toml`, never in
+the repo.
 
-## Install a machine
+## Security model
 
-```bash
-git clone https://github.com/ilmal/distrobuted-tmux-controller && cd distrobuted-tmux-controller
-go build -o dtc ./cmd/dtc
-./install.sh http://<hub-host>:7331 <token>   # binary, config, agent, tmux titles
-```
+Auth is a **set of bearer tokens, one per machine**: the hub loads a directory
+of token files, the file name being the machine it speaks for, and a heartbeat
+presenting a named token must claim that same host — anything else is rejected
+as a forged origin, so the hub always knows which machine is calling. Every
+route requires a valid token (heartbeats, the API and the status page alike).
+Agents and the CLI send `Authorization: Bearer`; a browser opens the status page
+with HTTP Basic (any username, a token as the password).
 
-`install.sh` writes the real hub URL and token only to `~/.config/dtc/`,
-never prints them, and never touches the repo.
+Tokens are a second layer, not the only one: the hub binds the tailnet/private
+interface, and the bundled NetworkPolicy scopes cluster access to your subnet
+ranges. Heartbeat-grown state is capped (distinct hosts, sessions per host,
+stale-host pruning) so no caller can grow the state file without limit.
 
-Hub deployment lives in `deploy/` (k8s manifest + Dockerfile). The token is
-applied out-of-band: `kubectl -n dtc create secret generic dtc-token --from-file=token=...`.
+## The dashboard
 
-## Dashboard keys
+`dtc` opens the fleet. A tab per machine (plus `all`), colour groups with a
+manual order you control, a live pane preview, and one-key attach.
 
 | | |
 |---|---|
 | `enter` | attach (local tmux, or ssh + `tmux new-session -A`) |
-| `p` | live pane preview (3000 lines, scrollable, session-colored border) |
+| `→` / `←` | live pane preview (3000 lines, scrollable) / back |
 | `c` / `t` / `r` | set color / tag / rename (applies on the owning host) |
 | `n` / `K` | new session on any host / kill (with confirm) |
-| `V` | switch view: **colors** (grouped, manual order) ⇄ **flat list** (sortable) |
-| `o` | open every session in the group you are on as tabs in this tmux session |
-| `⇧↑` / `⇧↓` | move the selected session one place inside its color group |
+| `V` | cycle views: **colors** ⇄ **flat list** ⇄ **clusters** |
+| `o` | open every session in the group you are on as tabs, here |
+| `⇧↑` / `⇧↓` | move the selected session within its color group |
 | `P` | manage colors: reorder the groups, rename them |
-| `1`–`5` | sort (flat list only): `1` color · `2` host (grouped, local first) · `3` activity · `4` created · `5` name |
-| `s`, `S` | cycle sort, reverse |
-| `tab` / `⇧tab` | next / previous host tab (`]` / `[` also work) |
-| `0` | the “all” tab |
-| `6`–`9` | jump straight to the 1st–4th host tab |
+| `1`–`5`, `s`, `S` | sort (flat list): color · host · activity · created · name |
+| `tab` / `⇧tab` | next / previous host tab (`]` / `[`) |
+| `0` | the `all` tab |
 | `/` | filter by name/host/tag (`esc` clears) |
 | `R`, `?`, `q` | refresh, help, quit |
-| `H` | reveal/hide hosts marked `hidden = true` in config (client machines) |
+| `H` | reveal hosts marked `hidden` (client machines) |
 
-### Host tabs
+**Host tabs.** The fleet is split into one tab per machine, created
+automatically, plus an `all` tab — tab between computers instead of scrolling
+one list. The tab bar carries per-host counts and is filter-independent.
 
-The fleet is split into **one tab per machine**, created automatically, plus
-an `all` tab — so you tab between computers instead of scrolling one flat
-list. The tab bar carries per-host session counts (`all 41 · node1 20 · main 21`)
-and is filter-independent, so it always shows where things are. On a
-single-host tab the HOST column is dropped and the row gets the width back.
+**Client machines** (a laptop whose sessions are just scratch terminals) can be
+marked `hidden = true` in config — they drop out of the TUI, `ls`, name
+resolution and the hub page, with a `(+N hidden)` note so nothing is lost. A
+machine can also declare *itself* hidden in its heartbeat, so every dashboard
+agrees without repeating the setting. Reveal with `H` / `ls --all` / `?all=1`.
 
-Tabs are ordered local machine first, then alphabetically. A tab whose host
-leaves the fleet falls back to `all` rather than showing an empty list.
+**Colors are labels you choose, not statuses.** Nothing is coloured until you
+say so. Nine pastel colours keep a full column of dots calm on a dark terminal:
 
-Client machines (a laptop you sit at, whose sessions are just terminal
-windows) can be marked `hidden = true` in `config.toml` — they drop out of
-the TUI, `ls`, name resolution, and the hub's web page, with a
-`(+N hidden — dtc ls --all)` note so nothing is silently lost. A machine can
-also declare *itself* hidden: the agent sends that flag in every heartbeat, so
-every dashboard agrees without repeating the setting in each machine's config.
-This covers the client machine's **own** view as well — its scratch windows are
-the noise the flag exists to remove, and showing them only on the machine you
-are least likely to be reading the fleet from is the least useful case. Reveal
-with `H` (TUI), `--all` (ls), or `?all=1` (hub page) any time.
+| red 🔴 | orange 🟠 | yellow 🟡 | green 🟢 | cyan 🔷 | blue 🔵 | purple 🟣 | pink 🌸 | gray ⚪ |
+|---|---|---|---|---|---|---|---|---|
 
-Host and color sorts render grouped section headers with per-group counts;
-activity freshness is color-coded (green < 5 min, amber < 1 h, dim older).
+Renaming a colour changes only its label — the key stored on the session never
+moves, so a rename can't orphan a session. The palette (order + labels) and
+each group's manual order live **on the hub**, so a group spanning machines
+looks identical from every dashboard.
 
-CLI: `dtc ls [--sort color|host|activity|created|name|cluster]`, `dtc attach NAME`,
-`dtc new NAME --host H` (`dtc n H NAME` for short), `dtc mirror NAME`,
+**Opening a whole colour.** `o` opens every session in the cursor's group as a
+new window (tab) of the tmux session dtc runs in — dtc's own window plus one
+tab per session, each attached; across machines too (`ssh -t … tmux
+new-session -A`). The set is recorded as a **cluster**, so you can reopen the
+same layout later with `m` / `dtc mirror NAME`.
+
+**Terminal tab titles.** Ghostty (and most terminals) have no tab-colour
+escape sequence, so dtc puts the colour in the tab *title* as an emoji via
+`set-titles` — the tab reads e.g. `🔴 proj`.
+
+CLI: `dtc ls [--sort color|host|activity|created|name|cluster]`,
+`dtc attach NAME`, `dtc new NAME --host H` (`dtc n H NAME`), `dtc mirror NAME`,
 `dtc clusters`, `dtc kill NAME`, `dtc color NAME <color|none>`.
-`dtc new` attaches to the session it creates; `--detach` leaves it detached.
-
-## Three views
-
-`V` cycles the three ways of reading the same fleet.
-
-- **colors** — one heading per color, and the order is *yours*: `⇧↑`/`⇧↓`
-  move a session inside its group, `P` reorders and renames the groups
-  themselves. The `1`–`5` sort keys do nothing here; a manual order and a sort
-  key would fight, and the manual one wins.
-- **flat list** — one sortable list (`1`–`5`, `s`, `S`). A color is only the
-  dot on the left, never a sub-heading.
-- **clusters** — one heading per cluster (see below). The order is the cluster's
-  stored member order, since that order *is* the window layout.
-
-Because nothing is colored by default, the colors view initially renders as a
-single plain list — headings only appear once you actually use two or more
-colors.
-
-### Opening a whole color
-
-`o` on a color group opens **every session in it as a new window (tab) of the
-tmux session dtc is running in** — dtc's own window plus one tab per session,
-each attached. A group that spans machines works too: sessions on this host
-become local windows directly, and a remote session's window is a shell running
-the same `ssh -t <host> tmux new-session -A -s <name>` that `enter` uses.
-
-dtc has to be running inside tmux for this (there is no window to add to
-otherwise); it says so instead of failing silently.
-
-## Clusters and mirroring
-
-A **cluster** is a named set of sessions that dtc opened together as tabs in one
-terminal window. It exists because the terminal cannot be asked which tabs share
-a window: Ghostty on Linux is one process for every window and exposes no window
-properties, and a session's sid/pgid do not discriminate either. So dtc records
-the sets *it* opened — that is the only authority on the grouping.
-
-Open a group with `o` and the set it just opened is recorded as a cluster named
-after the group, automatically. `dtc clusters` lists them; `dtc ls --group
-cluster` adds a CLUSTER column; the hub page renders them above the hosts.
-
-`m` in the clusters view (or `dtc mirror NAME`) opens that cluster's members as
-tabs **here**, in the cluster's stored order — reproducing the layout is the
-point, so the order is reproduced with it. A member whose host is offline is
-reported and skipped; the rest still open. Clusters are stored on the hub, like
-the palette, so they survive a machine being down and are the same from every
-dashboard.
-
-## Colors and Ghostty tabs
-
-Colors, tags and titles are stored as tmux user options (`@dtc-color`,
-`@dtc-tag`, `@dtc-title`) **on the owning host** and mirrored to the hub, so
-they're consistent no matter which dashboard you use.
-
-There are nine colors, in a deliberately **pastel** palette so a full column of
-dots stays calm on a dark terminal:
-
-| | name | emoji |
-|---|---|---|
-| `217` | red | 🔴 |
-| `216` | orange | 🟠 |
-| `222` | yellow | 🟡 |
-| `157` | green | 🟢 |
-| `159` | cyan | 🔷 |
-| `153` | blue | 🔵 |
-| `183` | purple | 🟣 |
-| `218` | pink | 🌸 |
-| `250` | gray | ⚪ |
-
-**Nothing is colored until you say so.** A new session starts plain, and the
-fleet starts as one list; `c` gives a session a color, `o` opens a whole group,
-and `dtc color NAME none` clears one again. A color you set means exactly what
-you decided it means.
-
-Renaming a color (`P`, then `r`) changes only its **label** — the key stored on
-the session never moves, so a rename can never orphan a session. The palette's
-order and labels, and each group's manual session order, live **on the hub**,
-not in per-machine config or a tmux option: a color group spans machines, so
-one write is what keeps every dashboard grouping the fleet identically.
-
-### Reading a row
-
-```
-●  SESSION     HOST   ATT  ACT   TAG    PREVIEW
-🔵 k8s         node1     ·   2h    infra  kubectl get pods
-```
-
-- **`ATT`** — whether a client is currently attached.
-- **`ACT`** — time since the last activity, colored by freshness (green
-  < 5 min, amber < 1 h, gray < 24 h, dim older). This is the row's *only*
-  freshness signal; the leading dot is the session's color, not its age.
-
-Ghostty (as of 1.3.x) has **no tab-color escape sequence** — the OSC 6 PR was
-rejected upstream ([#12858](https://github.com/ghostty-org/ghostty/pull/12858)),
-tab color via keybind/AppleScript is still open
-([#11498](https://github.com/ghostty-org/ghostty/issues/11498)). So dtc puts
-the color in the tab *title* as an emoji dot (🔴🟠🟡🟢🔷🔵🟣🌸⚪) via
-`set-titles` — the tab reads e.g. `🔴 proj`. When Ghostty grows a real
-tab-color OSC, the agent is the single place to add it.
 
 ## API
 
 ```
-GET  /healthz            liveness (no auth)
-GET  /                   HTML status page (bearer token; a browser prompts for
-                         HTTP Basic — any username, the token as the password)
-POST /api/v1/heartbeat   agent: {host, tmux_version, os, arch, hidden, sessions[]}
-GET  /api/v1/sessions    fleet state + palette + group order + clusters
-PATCH /api/v1/meta       dashboard: optimistic color/tag patch (pinned 90s)
-GET  /api/v1/palette     the fleet's colors in display order, with labels
-PUT  /api/v1/palette     replace palette order/labels (must name all nine once)
-PUT  /api/v1/order       replace one color group's manual session order
-GET  /api/v1/clusters    the fleet's named tab groups
-PUT  /api/v1/clusters    create or replace one cluster {name, members[]}
+GET    /healthz                 liveness (no auth)
+GET    /                        HTML status page (bearer, or Basic auth)
+POST   /api/v1/heartbeat        agent: {host, tmux_version, os, arch, hidden, sessions[]}
+GET    /api/v1/sessions         fleet state + palette + group order + clusters
+PATCH  /api/v1/meta             dashboard: optimistic color/tag patch (pinned 90s)
+GET    /api/v1/palette          the fleet's colors in display order, with labels
+PUT    /api/v1/palette          replace palette order/labels (must name all nine once)
+PUT    /api/v1/order            replace one color group's manual session order
+GET    /api/v1/clusters         the fleet's named tab groups
+PUT    /api/v1/clusters         create or replace one cluster {name, members[]}
 DELETE /api/v1/clusters/{name}  delete one cluster
 ```
 
-`/api/v1/sessions` carries the palette, the order and the clusters alongside the
-hosts, so a dashboard renders the fleet exactly as every other one does from a
-single fetch. The two `PUT`s reject payloads that would leave the fleet
-inconsistent: a palette that does not name each of the nine colors exactly once
-is refused, and an order that names a session that is gone, or one that is no
-longer in that group, is dropped rather than stored.
+`/api/v1/sessions` carries palette, order and clusters alongside the hosts, so
+a dashboard renders the fleet exactly as every other one does from a single
+fetch. Writes that would leave the fleet inconsistent are refused: a palette
+must name each of the nine colours exactly once, and an order naming a gone or
+misplaced session is dropped rather than stored.
 
-Clusters diverge from orders on purpose. A cluster is the set of sessions dtc
-opened together as tabs in one terminal window — the terminal exposes no window
-API, so dtc's own record is the only authority on the grouping. Membership is
-not implied by anything on the session, so a cluster's members are **not**
-validated against live sessions: one on an offline machine is kept, and only the
-heartbeat prunes a member whose host has gone. A recolor therefore leaves
-clusters untouched, where it does rewrite the color groups' orders.
+## Development
+
+```bash
+make check      # go vet + go test -race — the pre-deploy gate
+make test       # the full unit + end-to-end suite
+```
+
+Tests use a fake `tmux` on `PATH` and a real in-process hub, so they never
+touch your live sessions. `install.sh` also drops a bash-completion file so
+`dtc <TAB>` completes fleet session names.
+
+## License
+
+MIT.
