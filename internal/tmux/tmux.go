@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/ilmal/distrobuted-tmux-controller/internal/colors"
 	"github.com/ilmal/distrobuted-tmux-controller/internal/model"
@@ -196,6 +197,46 @@ func NameWindow(windowID, title string) error {
 	return err
 }
 
+// Tab is one window the caller wants opened: the command its pane runs, and the
+// tab title to apply once the pane has attached.
+type Tab struct {
+	Cmd   *exec.Cmd
+	Title string
+}
+
+// AttachDelay is how long a freshly opened window is given to attach before its
+// tab title is set; set-option on a window whose pane has not started yet is
+// lost.
+const AttachDelay = 350 * time.Millisecond
+
+// OpenTabs opens one window per tab in the session `into`, chaining each window
+// after the previous one so they come out in the caller's order, and names each
+// once its pane has attached. A failure on one tab does not stop the rest: it is
+// recorded and the loop continues. Returns how many opened and the first error,
+// so a partial success can be reported as a success with a note.
+//
+// Serial by necessity, not by accident: each window has to exist before the next
+// one can anchor to it (see OpenWindow on why the anchor advances).
+func OpenTabs(into string, tabs []Tab) (int, error) {
+	opened := 0
+	var firstErr error
+	anchor := into
+	for _, t := range tabs {
+		id, err := OpenWindow(anchor, t.Cmd)
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		anchor = id
+		time.Sleep(AttachDelay)
+		_ = NameWindow(id, t.Title)
+		opened++
+	}
+	return opened, firstErr
+}
+
 // envWithout copies the process environment without the named variables.
 func envWithout(keys ...string) []string {
 	drop := map[string]bool{}
@@ -302,6 +343,33 @@ func Kill(name string) error {
 func NewDetached(name string) error {
 	_, err := run("new-session", "-d", "-s", name)
 	return err
+}
+
+// SwitchClient moves the attached client of the current session to `name`,
+// creating the session first when missing. This is what "connect me" must be
+// from inside tmux: `new-session -A` refuses to run nested ("sessions should
+// be nested with care"), which made dtc attach a silent no-op on machines
+// whose terminal starts tmux for every window. After the switch, tmux's
+// set-titles renames the tab from the session's @dtc-title.
+func SwitchClient(name string) error {
+	if _, err := run("has-session", "-t", name); err != nil {
+		if err := NewDetached(name); err != nil {
+			return err
+		}
+	}
+	_, err := run("switch-client", "-t", name)
+	return err
+}
+
+// RetitleCurrentWindow sets @dtc-title on the window this process runs in, so
+// the tab shows `title` even though the pane is about to be replaced by a
+// nested remote client whose own titles tmux swallows.
+func RetitleCurrentWindow(title string) error {
+	id, err := run("display-message", "-p", "#{window_id}")
+	if err != nil {
+		return err
+	}
+	return NameWindow(strings.TrimSpace(id), title)
 }
 
 // AttachCmd builds the interactive attach-or-create command for a session.

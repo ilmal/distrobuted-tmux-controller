@@ -10,7 +10,7 @@ hub_url = "http://<hub-host>:7331"
 # token_file = "token"
 
 # agent hostname reported to the hub (defaults to `hostname`)
-# hostname = "cn1"
+# hostname = "node1"
 
 # How to reach each fleet host for attach/preview/mutations.
 # Keys must match the hostname the agent reports.

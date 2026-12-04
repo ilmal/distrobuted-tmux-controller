@@ -1,6 +1,9 @@
 package tui
 
 import (
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -55,26 +58,26 @@ func sized(m *Model) *Model {
 	return &out
 }
 
-// testModel builds a Model with a canned fleet: a local machine (cn1), another
+// testModel builds a Model with a canned fleet: a local machine (node1), another
 // server (main), and a client machine (laptop) that declares itself hidden.
 func testModel() *Model {
 	cfg := &config.Config{
-		Hostname: "cn1",
+		Hostname: "node1",
 		Hosts: map[string]config.HostCfg{
-			"cn1":    {},
-			"main":   {SSH: "main"},
+			"node1":    {},
+			"web":   {SSH: "web"},
 			"laptop": {SSH: "laptop"},
 		},
 	}
-	m := &Model{cfg: cfg, confirmRow: -1, grouped: true, palette: colors.DefaultPalette()}
+	m := &Model{cfg: cfg, confirmRow: -1, mode:       viewColors, palette: colors.DefaultPalette()}
 	now := time.Now()
 	m.fleet = []model.Host{
-		{Name: "cn1", LastSeen: now, Sessions: []model.Session{
-			{Name: "alpha", Host: "cn1", Activity: now.Unix()},
-			{Name: "beta", Host: "cn1", Activity: now.Unix()},
+		{Name: "node1", LastSeen: now, Sessions: []model.Session{
+			{Name: "alpha", Host: "node1", Activity: now.Unix()},
+			{Name: "beta", Host: "node1", Activity: now.Unix()},
 		}},
-		{Name: "main", LastSeen: now, Sessions: []model.Session{
-			{Name: "gamma", Host: "main", Activity: now.Unix()},
+		{Name: "web", LastSeen: now, Sessions: []model.Session{
+			{Name: "gamma", Host: "web", Activity: now.Unix()},
 		}},
 		// Declares itself a client machine via its heartbeat.
 		{Name: "laptop", LastSeen: now, Hidden: true, Sessions: []model.Session{
@@ -141,12 +144,12 @@ func TestTabScopesRows(t *testing.T) {
 		t.Fatalf("expected 2 host tabs (client hidden), got %d", len(m.visibleHosts()))
 	}
 	// Tabs are ordered local-first.
-	if got := m.visibleHosts()[0]; got != "cn1" {
+	if got := m.visibleHosts()[0]; got != "node1" {
 		t.Fatalf("expected local host first, got %q", got)
 	}
-	m.setTab("main")
-	if len(m.rows) != 1 || m.rows[0].Host != "main" {
-		t.Fatalf("main tab should hold only main sessions, got %d rows", len(m.rows))
+	m.setTab("web")
+	if len(m.rows) != 1 || m.rows[0].Host != "web" {
+		t.Fatalf("main tab should hold only its own sessions, got %d rows", len(m.rows))
 	}
 	m.setTab(allTab)
 	if len(m.rows) != 3 {
@@ -156,7 +159,7 @@ func TestTabScopesRows(t *testing.T) {
 
 func TestTabSurvivesFilter(t *testing.T) {
 	m := testModel()
-	m.setTab("cn1")
+	m.setTab("node1")
 	m.filter = "alpha"
 	m.applyFilterSort()
 	if len(m.rows) != 1 || m.rows[0].Name != "alpha" {
@@ -171,28 +174,28 @@ func TestTabSurvivesFilter(t *testing.T) {
 
 func TestCycleTabWraps(t *testing.T) {
 	m := testModel()
-	// all -> cn1 -> main -> all
+	// all -> node1 -> main -> all
 	m.cycleTab(1)
-	if m.tabHost != "cn1" {
-		t.Fatalf("expected cn1, got %q", m.tabHost)
+	if m.tabHost != "node1" {
+		t.Fatalf("expected node1, got %q", m.tabHost)
 	}
 	m.cycleTab(1)
-	if m.tabHost != "main" {
-		t.Fatalf("expected main, got %q", m.tabHost)
+	if m.tabHost != "web" {
+		t.Fatalf("expected web, got %q", m.tabHost)
 	}
 	m.cycleTab(1)
 	if m.tabHost != allTab {
 		t.Fatalf("expected wrap to all, got %q", m.tabHost)
 	}
 	m.cycleTab(-1)
-	if m.tabHost != "main" {
-		t.Fatalf("expected backward wrap to main, got %q", m.tabHost)
+	if m.tabHost != "web" {
+		t.Fatalf("expected backward wrap to web, got %q", m.tabHost)
 	}
 }
 
 func TestTabFallsBackWhenHostVanishes(t *testing.T) {
 	m := testModel()
-	m.setTab("main")
+	m.setTab("web")
 	// main drops out of the fleet entirely.
 	m.fleet = m.fleet[:1]
 	m.buildRows()
@@ -206,7 +209,7 @@ func TestTabCountsIgnoreFilter(t *testing.T) {
 	m.filter = "alpha"
 	m.applyFilterSort()
 	all, per := m.tabCounts()
-	if all != 3 || per["cn1"] != 2 || per["main"] != 1 {
+	if all != 3 || per["node1"] != 2 || per["web"] != 1 {
 		t.Fatalf("tab counts should be filter-independent, got all=%d per=%v", all, per)
 	}
 }
@@ -237,11 +240,11 @@ func TestPaletteIsPastelAndComplete(t *testing.T) {
 // into a real color: the fleet starts as one plain list.
 func TestUncoloredByDefault(t *testing.T) {
 	for _, in := range []string{"", "bogus", "red-ish"} {
-		d := colors.For("lawcrawl", in)
+		d := colors.For("proj", in)
 		if d.Colored() {
 			t.Fatalf("color %q resolved to %q, want uncolored", in, d.Name)
 		}
-		if got := d.Title("lawcrawl"); got != "lawcrawl" {
+		if got := d.Title("proj"); got != "proj" {
 			t.Fatalf("uncolored title should be the bare name, got %q", got)
 		}
 	}
@@ -256,14 +259,14 @@ func TestGroupedOrderUsesManualThenName(t *testing.T) {
 	m := testModel()
 	m.palette = colors.DefaultPalette()
 	m.order = []model.GroupOrder{{Group: "green", Items: []model.OrderedItem{
-		{Host: "cn1", Name: "zeta"},
+		{Host: "node1", Name: "zeta"},
 	}}}
-	m.fleet = []model.Host{{Name: "cn1", LastSeen: time.Now(), Sessions: []model.Session{
-		{Name: "plain", Host: "cn1", Color: ""},
-		{Name: "beta", Host: "cn1", Color: "green"},
-		{Name: "alpha", Host: "cn1", Color: "green"},
-		{Name: "zeta", Host: "cn1", Color: "green"},
-		{Name: "red1", Host: "cn1", Color: "red"},
+	m.fleet = []model.Host{{Name: "node1", LastSeen: time.Now(), Sessions: []model.Session{
+		{Name: "plain", Host: "node1", Color: ""},
+		{Name: "beta", Host: "node1", Color: "green"},
+		{Name: "alpha", Host: "node1", Color: "green"},
+		{Name: "zeta", Host: "node1", Color: "green"},
+		{Name: "red1", Host: "node1", Color: "red"},
 	}}}
 	m.buildRows()
 	var got []string
@@ -288,11 +291,11 @@ func TestGroupedOrderUsesManualThenName(t *testing.T) {
 // than a group heading.
 func TestFlatListSortsAndDropsColorHeadings(t *testing.T) {
 	m := testModel()
-	m.grouped = false
+	m.mode = viewFlat
 	now := time.Now()
-	m.fleet = []model.Host{{Name: "cn1", LastSeen: now, Sessions: []model.Session{
-		{Name: "old", Host: "cn1", Color: "green", Activity: now.Add(-time.Hour).Unix()},
-		{Name: "new", Host: "cn1", Color: "red", Activity: now.Unix()},
+	m.fleet = []model.Host{{Name: "node1", LastSeen: now, Sessions: []model.Session{
+		{Name: "old", Host: "node1", Color: "green", Activity: now.Add(-time.Hour).Unix()},
+		{Name: "new", Host: "node1", Color: "red", Activity: now.Unix()},
 	}}}
 	m.buildRows()
 	m.sort = 2 // activity, newest first
@@ -311,17 +314,17 @@ func TestFlatListSortsAndDropsColorHeadings(t *testing.T) {
 // is never left in a half-sorted state.
 func TestViewToggleKeepsBothOrders(t *testing.T) {
 	m := testModel()
-	m.fleet = []model.Host{{Name: "cn1", LastSeen: time.Now(), Sessions: []model.Session{
-		{Name: "zulu", Host: "cn1", Color: ""},
-		{Name: "alpha", Host: "cn1", Color: "blue"},
+	m.fleet = []model.Host{{Name: "node1", LastSeen: time.Now(), Sessions: []model.Session{
+		{Name: "zulu", Host: "node1", Color: ""},
+		{Name: "alpha", Host: "node1", Color: "blue"},
 	}}}
-	m.grouped = false
+	m.mode = viewFlat
 	m.buildRows()
 	m.sort = 4 // by name: alpha, zulu
 	if m.rows[0].Name != "alpha" {
 		t.Fatalf("name sort wrong: %q first", m.rows[0].Name)
 	}
-	m.grouped = true
+	m.mode = viewColors
 	m.applyFilterSort()
 	if m.rows[0].Name != "alpha" {
 		t.Fatalf("colors view should lead with the colored group, got %q", m.rows[0].Name)
@@ -387,7 +390,7 @@ func TestColorLabelRenameKeepsKey(t *testing.T) {
 func TestSingleHostTabDropsHostColumn(t *testing.T) {
 	m := testModel()
 	m.width, m.height = 140, 40
-	m.setTab("cn1")
+	m.setTab("node1")
 	view := m.viewList()
 	if !containsStr(view, "SESSION") {
 		t.Fatal("view missing the session header")
@@ -403,7 +406,7 @@ func TestSingleHostTabDropsHostColumn(t *testing.T) {
 func TestNoWindowColumn(t *testing.T) {
 	m := testModel()
 	m.width, m.height = 140, 40
-	for _, tab := range []string{allTab, "cn1"} {
+	for _, tab := range []string{allTab, "node1"} {
 		m.setTab(tab)
 		for _, line := range splitLines(m.viewList()) {
 			// The header and the rows must not carry a window count. "W" as a
@@ -419,7 +422,7 @@ func TestNoWindowColumn(t *testing.T) {
 func TestTabBarShowsCounts(t *testing.T) {
 	m := testModel()
 	bar := m.tabBar()
-	for _, want := range []string{"all 3", "cn1 2", "main 1"} {
+	for _, want := range []string{"all 3", "node1 2", "web 1"} {
 		if !containsStr(bar, want) {
 			t.Fatalf("tab bar missing %q in %q", want, bar)
 		}
@@ -463,10 +466,10 @@ func TestOpenGroupOpensEachMemberInOrder(t *testing.T) {
 	t.Setenv("TMUX", "/tmp/probe.sock,4242,0")
 
 	m := testModel()
-	m.fleet = []model.Host{{Name: "cn1", LastSeen: time.Now(), Sessions: []model.Session{
-		{Name: "alpha", Host: "cn1", Color: "green"},
-		{Name: "beta", Host: "cn1", Color: "green"},
-		{Name: "solo", Host: "cn1", Color: "red"},
+	m.fleet = []model.Host{{Name: "node1", LastSeen: time.Now(), Sessions: []model.Session{
+		{Name: "alpha", Host: "node1", Color: "green"},
+		{Name: "beta", Host: "node1", Color: "green"},
+		{Name: "solo", Host: "node1", Color: "red"},
 	}}}
 	m.buildRows()
 
@@ -515,8 +518,8 @@ func TestOpenGroupShellsOutForRemoteHosts(t *testing.T) {
 	t.Setenv("TMUX", "/tmp/probe.sock,4242,0")
 
 	m := testModel()
-	m.fleet = []model.Host{{Name: "main", LastSeen: time.Now(), Sessions: []model.Session{
-		{Name: "gamma", Host: "main", Color: "green"},
+	m.fleet = []model.Host{{Name: "web", LastSeen: time.Now(), Sessions: []model.Session{
+		{Name: "gamma", Host: "web", Color: "green"},
 	}}}
 	m.buildRows()
 
@@ -530,7 +533,7 @@ func TestOpenGroupShellsOutForRemoteHosts(t *testing.T) {
 	got := recorded(t, log)
 	// The remote attach goes over ssh, with the remote command handed to the
 	// remote shell as one quoted argument.
-	if !strings.Contains(got, "ssh -t -o ConnectTimeout=8 main 'tmux new-session -A -s gamma'") {
+	if !strings.Contains(got, "ssh -t -o ConnectTimeout=8 web 'tmux new-session -A -s gamma'") {
 		t.Fatalf("remote member not opened over ssh:\n%s", got)
 	}
 	// A foreign command carries no Env, so nothing may clear TMUX for it.
@@ -559,14 +562,14 @@ func TestOpenGroupFollowsTheManualGroupOrder(t *testing.T) {
 	t.Setenv("TMUX", "/tmp/probe.sock,4242,0")
 
 	m := testModel()
-	m.fleet = []model.Host{{Name: "cn1", LastSeen: time.Now(), Sessions: []model.Session{
-		{Name: "alpha", Host: "cn1", Color: "green"},
-		{Name: "beta", Host: "cn1", Color: "green"},
+	m.fleet = []model.Host{{Name: "node1", LastSeen: time.Now(), Sessions: []model.Session{
+		{Name: "alpha", Host: "node1", Color: "green"},
+		{Name: "beta", Host: "node1", Color: "green"},
 	}}}
 	// beta was dragged above alpha.
 	m.order = []model.GroupOrder{{Group: "green", Items: []model.OrderedItem{
-		{Host: "cn1", Name: "beta"},
-		{Host: "cn1", Name: "alpha"},
+		{Host: "node1", Name: "beta"},
+		{Host: "node1", Name: "alpha"},
 	}}}
 	m.buildRows()
 
@@ -686,12 +689,12 @@ func TestFailedLiveCaptureKeepsTheCachedFrame(t *testing.T) {
 // without bound over a long uptime.
 func TestCapturesPruneToTheLiveFleet(t *testing.T) {
 	m := testModel()
-	m.cap = map[string]string{"cn1\x1falpha": "x", "gone\x1fvanish": "y"}
+	m.cap = map[string]string{"node1\x1falpha": "x", "gone\x1fvanish": "y"}
 	m.buildRows()
 	if _, ok := m.cap["gone\x1fvanish"]; ok {
 		t.Error("a capture for a session no longer in the fleet was kept")
 	}
-	if _, ok := m.cap["cn1\x1falpha"]; !ok {
+	if _, ok := m.cap["node1\x1falpha"]; !ok {
 		t.Error("a capture for a live session was pruned")
 	}
 }
@@ -704,5 +707,237 @@ func TestPreviewSnippetIsNeverBlank(t *testing.T) {
 	got := previewSnippet("one ⏎ two")
 	if !strings.Contains(got, "one") || !strings.Contains(got, "two") || strings.Contains(got, "⏎") {
 		t.Errorf("snippet not split into lines: %q", got)
+	}
+}
+
+// ---- clusters ----
+
+// clusterModel is testModel with two clusters and one unclustered session, the
+// shape that exercises grouping: "work" holds two sessions, "notes" one, and
+// "solo" belongs to no cluster.
+func clusterModel(t *testing.T) *Model {
+	t.Helper()
+	m := testModel()
+	m.fleet = []model.Host{{Name: "node1", LastSeen: time.Now(), Sessions: []model.Session{
+		{Name: "alpha", Host: "node1"},
+		{Name: "beta", Host: "node1"},
+		{Name: "gamma", Host: "node1"},
+		{Name: "solo", Host: "node1"},
+	}}}
+	m.clusters = []model.Cluster{
+		{Name: "work", Members: []model.OrderedItem{{Host: "node1", Name: "beta"}, {Host: "node1", Name: "alpha"}}},
+		{Name: "notes", Members: []model.OrderedItem{{Host: "node1", Name: "gamma"}}},
+	}
+	m.rebuildClusters()
+	m.buildRows()
+	return m
+}
+
+// V cycles three views now, not two.
+func TestViewCyclesThreeModes(t *testing.T) {
+	m := sized(testModel())
+	if m.mode != viewColors {
+		t.Fatalf("default mode = %d, want viewColors", m.mode)
+	}
+	seen := map[viewMode]bool{m.mode: true}
+	for i := 0; i < 2; i++ {
+		next, _ := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("V")})
+		mv := next.(Model)
+		m = &mv
+		seen[m.mode] = true
+	}
+	if len(seen) != 3 {
+		t.Fatalf("V visited %d modes, want 3: %+v", len(seen), seen)
+	}
+	// The third press returns to the start.
+	next, _ := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("V")})
+	if got := next.(Model); got.mode != viewColors {
+		t.Fatalf("V did not wrap around: mode = %d, want viewColors", got.mode)
+	}
+}
+
+// The status line must differ per mode, or the key looks like it did nothing on
+// a fleet where every session is uncolored.
+func TestViewStatusNamesEachMode(t *testing.T) {
+	m := sized(testModel())
+	status := func(m Model) string { return m.status }
+	first := status(*m)
+	next, _ := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("V")})
+	m2 := next.(Model)
+	second := status(m2)
+	next, _ = m2.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("V")})
+	third := status(next.(Model))
+	if first == second || second == third || first == third {
+		t.Fatalf("mode statuses not distinct: %q / %q / %q", first, second, third)
+	}
+	if !strings.Contains(third, "cluster") {
+		t.Fatalf("the clusters view should say so: %q", third)
+	}
+}
+
+// The cluster view groups by cluster, clusters in name order, unclustered last.
+func TestClusterViewGroupsByCluster(t *testing.T) {
+	m := clusterModel(t)
+	m.mode = viewClusters
+	m.applyFilterSort()
+
+	var order []string
+	for _, r := range m.rows {
+		order = append(order, r.Name)
+	}
+	// notes, then work (name order), then the unclustered solo. Inside work the
+	// STORED order (beta, alpha) wins over the name sort.
+	want := []string{"gamma", "beta", "alpha", "solo"}
+	if strings.Join(order, ",") != strings.Join(want, ",") {
+		t.Fatalf("cluster view order = %v, want %v", order, want)
+	}
+}
+
+// The stored member order is the window layout, so the view must not re-sort it
+// alphabetically — that would misrepresent the tabs.
+func TestClusterViewUsesStoredMemberOrder(t *testing.T) {
+	m := clusterModel(t)
+	m.mode = viewClusters
+	m.applyFilterSort()
+	// beta is stored first even though "alpha" sorts ahead of it.
+	if m.rows[1].Name != "beta" || m.rows[2].Name != "alpha" {
+		t.Fatalf("stored order not honoured: %s then %s", m.rows[1].Name, m.rows[2].Name)
+	}
+}
+
+// Cluster headings belong to the cluster view only.
+func TestClusterHeadingsAbsentInOtherViews(t *testing.T) {
+	m := clusterModel(t)
+	for _, mode := range []viewMode{viewColors, viewFlat} {
+		m.mode = mode
+		m.applyFilterSort()
+		if got := sized(m).View(); strings.Contains(got, "no cluster") && mode == viewFlat {
+			t.Error("flat list should not render cluster headings")
+		}
+	}
+}
+
+// mirrorTarget only answers from the cluster view: anywhere else the key would
+// have to guess which cluster you meant.
+func TestMirrorTargetOnlyFromClusterView(t *testing.T) {
+	m := clusterModel(t)
+	m.mode = viewColors
+	if got := m.mirrorTarget(); got != "" {
+		t.Fatalf("mirrorTarget outside the cluster view = %q, want \"\"", got)
+	}
+	if !strings.Contains(m.status, "clusters view") {
+		t.Errorf("status should point at the clusters view: %q", m.status)
+	}
+	m.mode = viewClusters
+	m.applyFilterSort()
+	// Cursor sits on the first row: gamma, in "notes".
+	if got := m.mirrorTarget(); got != "notes" {
+		t.Fatalf("mirrorTarget = %q, want notes", got)
+	}
+}
+
+// mirrorCmd replays the cluster in STORED order, not the order the view sorts by.
+func TestMirrorOpensMembersInStoredOrder(t *testing.T) {
+	log := fakeTmux(t)
+	t.Setenv("TMUX", "/tmp/probe.sock,4242,0")
+
+	m := clusterModel(t)
+	m.mode = viewClusters
+	m.applyFilterSort()
+
+	msg := m.mirrorCmd("work")().(actionMsg)
+	if msg.err != nil {
+		t.Fatalf("unexpected error: %v", msg.err)
+	}
+	got := recorded(t, log)
+	betaAt := strings.Index(got, "-s beta")
+	alphaAt := strings.Index(got, "-s alpha")
+	if betaAt < 0 || alphaAt < 0 {
+		t.Fatalf("both members should open:\n%s", got)
+	}
+	if betaAt > alphaAt {
+		t.Errorf("mirror did not follow the stored order:\n%s", got)
+	}
+	if !strings.Contains(msg.note, "work") {
+		t.Errorf("note should name the cluster: %q", msg.note)
+	}
+}
+
+// A member whose host has no ssh route is reported, and the rest still open.
+func TestMirrorReportsUnknownHostButOpensTheRest(t *testing.T) {
+	log := fakeTmux(t)
+	t.Setenv("TMUX", "/tmp/probe.sock,4242,0")
+
+	m := clusterModel(t)
+	// gamma moves to a machine with no ssh route in cfg.
+	m.clusters = []model.Cluster{{Name: "mixed", Members: []model.OrderedItem{
+		{Host: "node1", Name: "alpha"},
+		{Host: "nowhere", Name: "gamma"},
+	}}}
+	m.rebuildClusters()
+	m.buildRows()
+	m.mode = viewClusters
+	m.applyFilterSort()
+
+	msg := m.mirrorCmd("mixed")().(actionMsg)
+	if msg.err != nil {
+		t.Fatalf("a partial success should not be an error: %v", msg.err)
+	}
+	if !strings.Contains(msg.note, "some failed") {
+		t.Errorf("note should flag the loss: %q", msg.note)
+	}
+	if got := recorded(t, log); !strings.Contains(got, "-s alpha") {
+		t.Errorf("the reachable member should still open:\n%s", got)
+	}
+}
+
+// Outside tmux there is no window to mirror into; say so.
+func TestMirrorRefusesOutsideTmux(t *testing.T) {
+	fakeTmux(t)
+	t.Setenv("TMUX", "")
+
+	m := clusterModel(t)
+	msg := m.mirrorCmd("work")().(actionMsg)
+	if msg.err == nil || !strings.Contains(msg.err.Error(), "tmux") {
+		t.Fatalf("want a message about needing tmux, got %v", msg.err)
+	}
+}
+
+// Opening a group also records it as a cluster — the layout becomes replayable
+// without a second keystroke.
+func TestOpenGroupRecordsTheCluster(t *testing.T) {
+	fakeTmux(t)
+	t.Setenv("TMUX", "/tmp/probe.sock,4242,0")
+
+	var putBody string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPut && strings.HasSuffix(r.URL.Path, "/clusters") {
+			b, _ := io.ReadAll(r.Body)
+			putBody = string(b)
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	m := testModel()
+	m.cfg.HubURL = srv.URL
+	m.fleet = []model.Host{{Name: "node1", LastSeen: time.Now(), Sessions: []model.Session{
+		{Name: "alpha", Host: "node1", Color: "green"},
+		{Name: "beta", Host: "node1", Color: "green"},
+	}}}
+	m.buildRows()
+
+	msg := m.openGroupCmd("green")().(actionMsg)
+	if msg.err != nil {
+		t.Fatalf("unexpected error: %v", msg.err)
+	}
+	if !strings.Contains(msg.note, "recorded") {
+		t.Errorf("note should say the cluster was recorded: %q", msg.note)
+	}
+	if !strings.Contains(putBody, `"name":"green"`) {
+		t.Fatalf("cluster not named after the color: %s", putBody)
+	}
+	if !strings.Contains(putBody, `"name":"alpha"`) || !strings.Contains(putBody, `"name":"beta"`) {
+		t.Fatalf("both members should be recorded: %s", putBody)
 	}
 }

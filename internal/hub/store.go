@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -20,10 +21,23 @@ var ErrNotFound = errors.New("session not found")
 // without limit.
 const maxOrderItems = 2000
 
+// Bounds on dashboard-authored cluster state. Unlike heartbeat state this is
+// written only by an authenticated operator action, but any token holder can
+// reach it, so it gets the same cap discipline.
+const (
+	// maxClusters caps distinct cluster names.
+	maxClusters = 64
+	// maxClusterMembers caps one cluster's membership.
+	maxClusterMembers = 256
+	// maxClusterNameLen caps a cluster name, measured in runes after
+	// normalization.
+	maxClusterNameLen = 48
+)
+
 // Bounds on heartbeat-grown state (SEC-OHD-003): state.json is rewritten on
 // every heartbeat, so the store must not grow with it. The fleet is a handful
 // of machines, so these caps sit far above any real size — they exist so even
-// a token holder running a hostile or buggy agent cannot exhaust cn1's disk.
+// a token holder running a hostile or buggy agent cannot exhaust node1's disk.
 const (
 	// maxHosts caps distinct hosts; creating one beyond it evicts the
 	// least-recently-seen host.
@@ -51,16 +65,22 @@ type Store struct {
 	Colors []model.PaletteEntry `json:"palette,omitempty"`
 	// Order holds each color group's manual session ordering, keyed by color key
 	// ("" = the uncolored group). It cannot live in a tmux option because a
-	// group spans hosts: one is on cn1, the next on the laptop.
+	// group spans hosts: one is on node1, the next on the laptop.
 	Order map[string][]model.OrderedItem `json:"order,omitempty"`
+	// ClusterSet is the fleet's named tab groups, keyed by cluster name. Like the
+	// palette and the group orders it spans hosts, so it is hub state rather
+	// than a tmux option on any one machine. (Named ClusterSet because Clusters
+	// is the accessor.)
+	ClusterSet map[string][]model.OrderedItem `json:"clusters,omitempty"`
 }
 
 func NewStore(path string) (*Store, error) {
 	s := &Store{
-		path:  path,
-		Hosts: map[string]*model.Host{},
-		Pins:  map[string]time.Time{},
-		Order: map[string][]model.OrderedItem{},
+		path:       path,
+		Hosts:      map[string]*model.Host{},
+		Pins:       map[string]time.Time{},
+		Order:      map[string][]model.OrderedItem{},
+		ClusterSet: map[string][]model.OrderedItem{},
 	}
 	b, err := os.ReadFile(path)
 	if err == nil {
@@ -73,6 +93,9 @@ func NewStore(path string) (*Store, error) {
 			}
 			if s.Order == nil {
 				s.Order = map[string][]model.OrderedItem{}
+			}
+			if s.ClusterSet == nil {
+				s.ClusterSet = map[string][]model.OrderedItem{}
 			}
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
@@ -175,6 +198,23 @@ func (s *Store) Heartbeat(hb model.Heartbeat) {
 			continue
 		}
 		s.Order[group] = alive
+	}
+
+	// The same for clusters: a host that just told us a session is gone is the
+	// authoritative signal, and it is the only pruning clusters get — membership
+	// is not derived from anything else the way a color group's is.
+	for name, items := range s.ClusterSet {
+		alive := items[:0]
+		for _, it := range items {
+			if it.Host != hb.Host || seen[it.Name] {
+				alive = append(alive, it)
+			}
+		}
+		if len(alive) == 0 {
+			delete(s.ClusterSet, name)
+			continue
+		}
+		s.ClusterSet[name] = alive
 	}
 
 	for k, until := range s.Pins {
@@ -354,4 +394,116 @@ func (s *Store) findLocked(host, name string) *model.Session {
 		}
 	}
 	return nil
+}
+
+// Clusters returns every non-empty cluster, sorted by name. Members are copied
+// out: the returned slices must not alias store state across the mutex.
+func (s *Store) Clusters() []model.Cluster {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]model.Cluster, 0, len(s.ClusterSet))
+	for name, items := range s.ClusterSet {
+		if len(items) == 0 {
+			continue
+		}
+		out = append(out, model.Cluster{Name: name, Members: append([]model.OrderedItem(nil), items...)})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out
+}
+
+// Cluster returns one cluster's members, or nil.
+func (s *Store) Cluster(name string) []model.OrderedItem {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]model.OrderedItem(nil), s.ClusterSet[name]...)
+}
+
+// SetCluster replaces one cluster's membership. Members are deduped and capped;
+// unknown host/session pairs are KEPT — a cluster may name a machine that is
+// merely offline, and refusing those would silently shrink the cluster on the
+// next write from any surface. The heartbeat prunes by the authoritative signal
+// instead (see Heartbeat). An empty member list deletes the cluster.
+//
+// This is the one place clusters diverge from SetGroupOrder: a color group's
+// membership *is* the color, so an unresolvable item is wrong there; cluster
+// membership is independent, so it has to survive a host going dark.
+func (s *Store) SetCluster(name string, members []model.OrderedItem) (model.Cluster, error) {
+	norm, ok := normalizeClusterName(name)
+	if !ok {
+		return model.Cluster{}, fmt.Errorf("cluster name must be 1..%d visible characters", maxClusterNameLen)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, exists := s.ClusterSet[norm]; !exists && len(s.ClusterSet) >= maxClusters {
+		// Evicting a named fleet-wide group is more surprising than refusing a
+		// write, so this one is an error rather than a silent drop.
+		return model.Cluster{}, fmt.Errorf("at most %d clusters", maxClusters)
+	}
+	if len(members) > maxClusterMembers {
+		members = members[:maxClusterMembers]
+	}
+	kept := make([]model.OrderedItem, 0, len(members))
+	seen := map[string]bool{}
+	for _, it := range members {
+		if it.Host == "" || it.Name == "" || seen[key(it.Host, it.Name)] {
+			continue
+		}
+		seen[key(it.Host, it.Name)] = true
+		kept = append(kept, it)
+	}
+	if len(kept) == 0 {
+		delete(s.ClusterSet, norm)
+		s.saveLocked()
+		return model.Cluster{Name: norm}, nil
+	}
+	s.ClusterSet[norm] = kept
+	s.saveLocked()
+	return model.Cluster{Name: norm, Members: append([]model.OrderedItem(nil), kept...)}, nil
+}
+
+// DeleteCluster removes a cluster. Removing one that is not there is not an
+// error — the caller wanted it gone.
+func (s *Store) DeleteCluster(name string) error {
+	norm, ok := normalizeClusterName(name)
+	if !ok {
+		return fmt.Errorf("cluster name must be 1..%d visible characters", maxClusterNameLen)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.ClusterSet, norm)
+	s.saveLocked()
+	return nil
+}
+
+// normalizeClusterName strips control characters, collapses whitespace, trims
+// and clips to maxClusterNameLen. A purely blank name is invalid.
+//
+// Not colors.NormalizeLabel: that helper's 32-byte cap is a rendering constraint
+// on a group heading, and importing a colors rule into store validation would
+// tie two unrelated surfaces together.
+func normalizeClusterName(s string) (string, bool) {
+	var b strings.Builder
+	space := false
+	n := 0
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			r = ' '
+		}
+		if r == ' ' {
+			if space || n == 0 {
+				continue
+			}
+			space = true
+		} else {
+			space = false
+		}
+		if n >= maxClusterNameLen {
+			break
+		}
+		b.WriteRune(r)
+		n++
+	}
+	out := strings.TrimRight(b.String(), " ")
+	return out, out != ""
 }

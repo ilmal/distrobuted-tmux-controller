@@ -46,8 +46,8 @@ type Server struct {
 }
 
 // LoadCredentials reads a directory of token files as the hub's credential
-// set. The file NAME is the credential's identity: `cn1` holds the token that
-// speaks for cn1. `token` is the legacy fleet-wide token (IdentityAny) — kept
+// set. The file NAME is the credential's identity: `node1` holds the token that
+// speaks for node1. `token` is the legacy fleet-wide token (IdentityAny) — kept
 // under its historical file name so existing secret/token layouts keep
 // working. Dot-prefixed and non-regular entries are skipped (secret volumes
 // mount through a `..data` symlink dir); empty files are skipped so a
@@ -103,6 +103,9 @@ func (s *Server) Router() http.Handler {
 	mux.Handle("GET /api/v1/palette", s.auth(http.HandlerFunc(s.getPalette)))
 	mux.Handle("PUT /api/v1/palette", s.auth(http.HandlerFunc(s.putPalette)))
 	mux.Handle("PUT /api/v1/order", s.auth(http.HandlerFunc(s.putOrder)))
+	mux.Handle("GET /api/v1/clusters", s.auth(http.HandlerFunc(s.getClusters)))
+	mux.Handle("PUT /api/v1/clusters", s.auth(http.HandlerFunc(s.putCluster)))
+	mux.Handle("DELETE /api/v1/clusters/{name}", s.auth(http.HandlerFunc(s.deleteCluster)))
 	return mux
 }
 
@@ -228,10 +231,11 @@ func (s *Server) heartbeat(w http.ResponseWriter, r *http.Request, cred Credenti
 
 func (s *Server) sessions(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, model.FleetResponse{
-		Now:    time.Now(),
-		Host:   s.Store.Fleet(),
-		Order:  s.Store.Orders(),
-		Colors: s.Store.Palette(),
+		Now:      time.Now(),
+		Host:     s.Store.Fleet(),
+		Order:    s.Store.Orders(),
+		Colors:   s.Store.Palette(),
+		Clusters: s.Store.Clusters(),
 	})
 }
 
@@ -264,6 +268,41 @@ func (s *Server) putOrder(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, model.GroupOrder{Group: o.Group, Items: s.Store.SetGroupOrder(o.Group, o.Items)})
 }
 
+func (s *Server) getClusters(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, model.ClusterList{Clusters: s.Store.Clusters()})
+}
+
+// putCluster differs from putOrder in surface area, not shape: SetCluster can
+// fail (bad name, too many clusters), so the error has to reach the caller as a
+// 400 rather than being silently dropped the way SetGroupOrder's cannot.
+func (s *Server) putCluster(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
+	var c model.Cluster
+	if err := json.NewDecoder(r.Body).Decode(&c); err != nil || c.Name == "" {
+		http.Error(w, "bad cluster", http.StatusBadRequest)
+		return
+	}
+	saved, err := s.Store.SetCluster(c.Name, c.Members)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	writeJSON(w, http.StatusOK, saved)
+}
+
+func (s *Server) deleteCluster(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("name")
+	if name == "" {
+		http.Error(w, "bad cluster", http.StatusBadRequest)
+		return
+	}
+	if err := s.Store.DeleteCluster(name); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
 func (s *Server) meta(w http.ResponseWriter, r *http.Request) {
 	var p model.MetaPatch
 	if err := json.NewDecoder(r.Body).Decode(&p); err != nil || p.Host == "" || p.Name == "" {
@@ -293,8 +332,25 @@ type pageHost struct {
 	Sessions []pageSession
 }
 
+type pageClusterMember struct {
+	Dot      string
+	Name     string
+	Host     string
+	Attached bool
+	// Missing means the member's host/session is not in the current fleet — an
+	// offline machine, or one whose sessions this view is hiding.
+	Missing bool
+}
+
+type pageCluster struct {
+	Name    string
+	Members []pageClusterMember
+	Hosts   int // distinct hosts, for the sub-line
+}
+
 type pageData struct {
 	Hosts      []pageHost
+	Clusters   []pageCluster
 	Total      int
 	Attached   int
 	Now        string
@@ -325,6 +381,7 @@ func (s *Server) page(w http.ResponseWriter, r *http.Request) {
 	showAll := r.URL.Query().Get("all") != ""
 	now := time.Now()
 	data := pageData{Now: now.Format("15:04:05"), ShowAll: showAll}
+	found := map[string]pageClusterMember{}
 	for _, h := range s.Store.Fleet() {
 		// A machine that declares itself a client (heartbeat Hidden) stays out
 		// of the fleet view unless explicitly revealed with ?all=1. Its sessions
@@ -349,8 +406,28 @@ func (s *Server) page(w http.ResponseWriter, r *http.Request) {
 			if sess.Attached {
 				data.Attached++
 			}
+			found[key(h.Name, sess.Name)] = pageClusterMember{
+				Dot: ps.Dot, Name: sess.Name, Host: h.Name, Attached: sess.Attached,
+			}
 		}
 		data.Hosts = append(data.Hosts, ph)
+	}
+	for _, c := range s.Store.Clusters() {
+		pc := pageCluster{Name: c.Name}
+		hosts := map[string]bool{}
+		for _, m := range c.Members {
+			if pm, ok := found[key(m.Host, m.Name)]; ok {
+				pc.Members = append(pc.Members, pm)
+				hosts[m.Host] = true
+			} else {
+				// Absent because the host is offline *or* hidden — say "not in
+				// this view", not "dead", or a hidden client machine would look
+				// like a broken session.
+				pc.Members = append(pc.Members, pageClusterMember{Name: m.Name, Host: m.Host, Missing: true})
+			}
+		}
+		pc.Hosts = len(hosts)
+		data.Clusters = append(data.Clusters, pc)
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	_ = tpl.Execute(w, data)

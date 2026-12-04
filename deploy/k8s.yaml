@@ -1,13 +1,12 @@
 # dtc hub — central tmux fleet registry.
-# Applied on cn1. Tokens are applied separately (NOT stored in this repo — it
-# is PUBLIC; values go in via kubectl --from-file only):
-#   kubectl -n dtc create secret generic dtc-token \
-#     --from-file=token=<legacy-file> --from-file=cn1=<file> --from-file=main=<file>
-# Secret keys are credential identities (SEC-OHD-010): the hub loads every
-# file under /etc/dtc; `cn1`/`main` speak for exactly that machine (a
-# heartbeat claiming another host is 403'd), while `token` is the legacy
-# fleet-wide wildcard kept ONLY until imlal-laptop is re-tokened — revoke it
-# then by recreating the secret without that key.
+# Applied on whatever node runs the hub. Tokens are applied separately and are
+# NOT stored in this repo (it is PUBLIC; values go in via kubectl --from-file):
+#   kubectl create secret generic dtc-token \
+#     --from-file=<hostname>=<token-file> ...
+# Secret keys are credential identities (SEC-OHD-010): the hub loads every file
+# under /etc/dtc; a file named for a machine speaks for exactly that machine (a
+# heartbeat claiming another host is 403'd). A file literally named `token`
+# is the legacy fleet-wide wildcard — avoid it for new setups.
 apiVersion: v1
 kind: Namespace
 metadata:
@@ -32,8 +31,10 @@ spec:
       labels:
         app: dtc-hub
     spec:
-      nodeSelector:
-        kubernetes.io/hostname: cn1
+      # Set this to the hostname of the node you want the hub on (or delete the
+      # nodeSelector to let the scheduler pick).
+      # nodeSelector:
+      #   kubernetes.io/hostname: your-node
       containers:
         - name: hub
           image: localhost:5000/dtc-hub:0.5.0
@@ -64,7 +65,7 @@ spec:
       volumes:
         - name: data
           hostPath:
-            path: /data/k8s/dtc
+            path: /var/lib/dtc
             type: DirectoryOrCreate
         - name: token
           secret:
@@ -72,7 +73,7 @@ spec:
 
 ---
 # SEC-OHD-001/002: the hub binds 0.0.0.0 for its hostPort, so scope who may
-# reach it to the tailnet, the node, and its own namespace.
+# reach it. Replace the CIDRs with YOUR tailnet / node subnet ranges.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata: {name: dtc-hub-ingress, namespace: dtc}
@@ -81,7 +82,7 @@ spec:
   policyTypes: [Ingress]
   ingress:
     - from:
-        - ipBlock: {cidr: 100.64.0.0/24}
-        - ipBlock: {cidr: 192.168.3.0/24}
+        - ipBlock: {cidr: 100.64.0.0/10}   # CGNAT/tailnet range — tighten to yours
+        - ipBlock: {cidr: 10.0.0.0/8}      # your node subnet — tighten to yours
         - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: dtc}}
       ports: [{protocol: TCP, port: 7331}]

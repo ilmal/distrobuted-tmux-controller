@@ -34,6 +34,16 @@ func (r row) key() string { return r.Host + "\x1f" + r.Name }
 // groupKey is the color group a row belongs to ("" = uncolored).
 func (r row) groupKey() string { return r.def.Name }
 
+// viewMode is what the list groups by. It replaced a `grouped bool` when
+// clusters became a third grouping — three states do not fit a bool.
+type viewMode int
+
+const (
+	viewColors   viewMode = iota // color groups, manual order, no sorting
+	viewFlat                     // one list you can sort (1..5)
+	viewClusters                 // clusters as headings, unclustered last
+)
+
 type Model struct {
 	cfg *config.Config
 
@@ -54,9 +64,16 @@ type Model struct {
 	palette []model.PaletteEntry
 	order   []model.GroupOrder
 
-	// grouped is the colors view (color groups as headings, manual order, no
-	// sorting); the alternative is a flat list you can sort. `V` toggles.
-	grouped bool
+	// clusters is the fleet's tab groups (hub state, last fetch); clusterOf and
+	// clusterPos are the flattened lookup the cluster view sorts by. Kept like
+	// the palette so the local-only fallback still shows the last known grouping.
+	clusters   []model.Cluster
+	clusterOf  map[string]string // session key -> cluster name ("" = none)
+	clusterPos map[string]int    // session key -> 1-based position in its cluster
+
+	// mode is what the list groups by: colors (manual order), a flat sortable
+	// list, or clusters (the tab groups dtc itself recorded). `V` cycles.
+	mode viewMode
 
 	sort     int // 0 color, 1 host, 2 activity, 3 created, 4 name
 	desc     bool
@@ -189,7 +206,7 @@ func New(cfg *config.Config) Model {
 		cfg:        cfg,
 		input:      ti,
 		confirmRow: -1,
-		grouped:    true, // colors view is the default; V gives the flat sortable list
+		mode:       viewColors, // colors view is the default; V cycles the rest
 		palette:    colors.DefaultPalette(),
 		cap:        map[string]string{},
 	}
@@ -688,12 +705,15 @@ func (m Model) updateList(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.hostPick = true
 		m.hostPickCur = 0
 	case "V":
-		m.grouped = !m.grouped
+		m.mode = (m.mode + 1) % 3
 		m.applyFilterSort()
-		if m.grouped {
+		switch m.mode {
+		case viewColors:
 			m.status = "colors view — groups are manual (⇧↑/⇧↓ to reorder, o opens one)"
-		} else {
+		case viewFlat:
 			m.status = "flat list — sorting by " + m.sortLabel()
+		default:
+			m.status = "clusters view — dtc's own window groups (m mirrors one here)"
 		}
 		m.statusAt = time.Now()
 	case "P":
@@ -703,12 +723,16 @@ func (m Model) updateList(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if len(m.rows) > 0 {
 			return m, m.openGroupCmd(m.rows[m.cur].groupKey())
 		}
+	case "m":
+		if name := m.mirrorTarget(); name != "" {
+			return m, m.mirrorCmd(name)
+		}
 	case "shift+up":
-		if m.grouped && len(m.rows) > 0 {
+		if m.mode == viewColors && len(m.rows) > 0 {
 			return m, m.moveSession(m.cur, -1)
 		}
 	case "shift+down":
-		if m.grouped && len(m.rows) > 0 {
+		if m.mode == viewColors && len(m.rows) > 0 {
 			return m, m.moveSession(m.cur, 1)
 		}
 	case "K", "x":
@@ -979,6 +1003,14 @@ func (m Model) newCmd(host, name, color string) tea.Cmd {
 		note += " in " + m.colorLabel(color)
 	}
 	return func() tea.Msg {
+		// Names are fleet-wide, so a name any machine has would make bare
+		// `dtc NAME` ambiguous — refuse here where the message is visible.
+		for _, r := range m.allRows {
+			if r.Name == name {
+				return actionMsg{err: fmt.Errorf(
+					"name %q already in use on %s — dtc names are fleet-wide", name, r.Host), note: note}
+			}
+		}
 		err := m.doTmux(host, "new-session", "-d", "-s", name)
 		if err == nil && color != "" {
 			err = m.doTmux(host, "set-option", "-t", name, "@dtc-color", color)
@@ -1004,10 +1036,11 @@ func (m Model) groupHint() string {
 // window is a plain shell running `ssh -t <host> tmux attach`; that is the same
 // command `enter` uses, just planted in a window instead of taking over the
 // terminal.
-func (m Model) openGroupCmd(group string) tea.Cmd {
-	// Snapshot the group from the unfiltered rows: a filter narrows the view,
-	// but "open this color" means the color. Order it the way the group is
-	// listed, so the tabs come out in the order they were read.
+// groupMembers returns one color group's rows in listed order, from the
+// unfiltered rows: a filter narrows the view, but "this color" means the color.
+// On a single-host tab that is another machine, the group is empty — opening it
+// would try to spawn tabs for sessions that are not here.
+func (m Model) groupMembers(group string) []row {
 	var members []row
 	for _, r := range m.allRows {
 		if r.groupKey() == group {
@@ -1018,11 +1051,56 @@ func (m Model) openGroupCmd(group string) tea.Cmd {
 	sort.SliceStable(members, func(i, j int) bool {
 		return m.groupLess(members[i], members[j], rank, ord)
 	})
-	localOnly := m.tabHost != allTab && !m.cfg.IsLocal(m.tabHost)
-	if localOnly {
-		members = nil
+	if m.tabHost != allTab && !m.cfg.IsLocal(m.tabHost) {
+		return nil
 	}
+	return members
+}
+
+// tabsFor turns rows into the windows that will attach to them. A local session
+// attaches here directly; a remote one becomes a plain shell running
+// `ssh -t <host> tmux attach`, the same command `enter` uses, just planted in a
+// window instead of taking over the terminal.
+func (m Model) tabsFor(members []row) []tmux.Tab {
+	tabs := make([]tmux.Tab, 0, len(members))
+	for _, r := range members {
+		var cmd *exec.Cmd
+		remote := !m.cfg.IsLocal(r.Host)
+		if remote {
+			alias, ok := m.cfg.SSHFor(r.Host)
+			if !ok || alias == "" {
+				// A tab with no route is skipped rather than opened as a dead
+				// shell; OpenTabs reports the loss through its count.
+				tabs = append(tabs, tmux.Tab{Cmd: nil, Title: r.Name})
+				continue
+			}
+			cmd = exec.Command("ssh", "-t", "-o", "ConnectTimeout=8", alias,
+				"tmux new-session -A -s "+tmux.Quote(r.Name))
+		} else {
+			cmd = tmux.AttachWindowCmd(r.Name)
+		}
+		title := r.def.Title(r.Name)
+		if remote {
+			title += " · " + r.Host
+		}
+		tabs = append(tabs, tmux.Tab{Cmd: cmd, Title: title})
+	}
+	return tabs
+}
+
+// openGroupCmd opens every session in one color group as a new window (tab) of
+// the tmux session dtc is running in, each attached — dtc's own window plus one
+// per session — and records the set on the hub as a named cluster, so a layout
+// you built by hand can be replayed later (`m`, or `dtc mirror`).
+func (m Model) openGroupCmd(group string) tea.Cmd {
+	members := m.groupMembers(group)
+	items := make([]model.OrderedItem, 0, len(members))
+	for _, r := range members {
+		items = append(items, model.OrderedItem{Host: r.Host, Name: r.Name})
+	}
+	tabs := m.tabsFor(members)
 	label := m.colorLabel(group)
+	cfg := m.cfg
 	into, inside := tmux.CurrentSession()
 	return func() tea.Msg {
 		if len(members) == 0 {
@@ -1034,48 +1112,90 @@ func (m Model) openGroupCmd(group string) tea.Cmd {
 		if !inside {
 			return actionMsg{err: fmt.Errorf("not inside tmux: run dtc in a tmux pane to open %q here", label)}
 		}
-		opened := 0
-		var firstErr error
-		// Each window is placed after the one before it, so the tabs come out in
-		// the order the group lists them. Anchoring every window to the *session*
-		// would pin them all to its current window and reverse the group.
-		anchor := into
-		for _, r := range members {
-			var cmd *exec.Cmd
-			if m.cfg.IsLocal(r.Host) {
-				cmd = tmux.AttachWindowCmd(r.Name)
-			} else {
-				alias, ok := m.cfg.SSHFor(r.Host)
-				if !ok || alias == "" {
-					if firstErr == nil {
-						firstErr = fmt.Errorf("no ssh route for %q", r.Host)
-					}
-					continue
-				}
-				cmd = exec.Command("ssh", "-t", "-o", "ConnectTimeout=8", alias,
-					"tmux new-session -A -s "+tmux.Quote(r.Name))
-			}
-			id, err := tmux.OpenWindow(anchor, cmd)
-			if err != nil {
-				if firstErr == nil {
-					firstErr = err
-				}
-				continue
-			}
-			anchor = id
-			// Name the tab after the session once its pane has attached.
-			time.Sleep(350 * time.Millisecond)
-			title := r.def.Title(r.Name)
-			if !m.cfg.IsLocal(r.Host) {
-				title += " · " + r.Host
-			}
-			_ = tmux.NameWindow(id, title)
-			opened++
-		}
+		opened, firstErr := tmux.OpenTabs(into, tabs)
 		if opened == 0 && firstErr != nil {
 			return actionMsg{err: firstErr}
 		}
 		note := fmt.Sprintf("opened %d session%s from %s", opened, plural(opened), label)
+		// Record what actually opened, in the order it opened. A failed PUT is a
+		// note, not an error: the tabs are already on screen.
+		if len(items) > 0 {
+			if err := client.PutCluster(cfg, model.Cluster{Name: label, Members: items}); err != nil {
+				if firstErr == nil {
+					firstErr = err
+				}
+			} else {
+				note += " · recorded as " + label
+			}
+		}
+		if firstErr != nil {
+			note += " (some failed)"
+		}
+		return actionMsg{note: note}
+	}
+}
+
+// mirrorTarget is the cluster the cursor is inside, or "" when there is nothing
+// to mirror. Only the cluster view knows which cluster a row belongs to, so
+// anywhere else the key explains itself rather than guessing.
+func (m *Model) mirrorTarget() string {
+	if m.mode != viewClusters {
+		m.status = "mirror works from the clusters view — press V to cycle there"
+		m.statusAt = time.Now()
+		return ""
+	}
+	if len(m.rows) == 0 {
+		return ""
+	}
+	name := m.clusterName(m.rows[m.cur])
+	if name == "" {
+		m.status = "this session is not in a cluster"
+		m.statusAt = time.Now()
+		return ""
+	}
+	return name
+}
+
+// mirrorCmd replays a cluster as live tabs in the tmux session dtc is running
+// in, one per member, in the order the cluster stores — not the order the view
+// happens to sort by. A cluster is a window layout; reproducing it means
+// reproducing its order. Members are resolved from allRows so a member the
+// current filter hides is still opened.
+func (m Model) mirrorCmd(name string) tea.Cmd {
+	var members []row
+	for _, c := range m.clusters {
+		if c.Name != name {
+			continue
+		}
+		byKey := map[string]row{}
+		for _, r := range m.allRows {
+			byKey[r.key()] = r
+		}
+		for _, it := range c.Members {
+			r, ok := byKey[it.Host+"\x1f"+it.Name]
+			if !ok {
+				// Not in the current fleet: an offline host, or a hidden one. Its
+				// tab cannot be opened, and OpenTabs' count will show the shortfall.
+				r = row{Session: model.Session{Name: it.Name, Host: it.Host}}
+			}
+			members = append(members, r)
+		}
+		break
+	}
+	tabs := m.tabsFor(members)
+	into, inside := tmux.CurrentSession()
+	return func() tea.Msg {
+		if len(members) == 0 {
+			return actionMsg{err: fmt.Errorf("cluster %q has no members", name)}
+		}
+		if !inside {
+			return actionMsg{err: fmt.Errorf("not inside tmux: run dtc in a tmux pane to mirror %q here", name)}
+		}
+		opened, firstErr := tmux.OpenTabs(into, tabs)
+		if opened == 0 && firstErr != nil {
+			return actionMsg{err: firstErr}
+		}
+		note := fmt.Sprintf("mirrored %s — %d tab%s", name, opened, plural(opened))
 		if firstErr != nil {
 			note += " (some failed)"
 		}
@@ -1197,8 +1317,35 @@ func (m *Model) loadFleet(fr *model.FleetResponse) {
 	if fr.Order != nil {
 		m.order = fr.Order
 	}
+	// Same nil-guard as Order: the degraded local-only path builds a response
+	// with no clusters, and that must keep the last known grouping on screen
+	// rather than blanking the view.
+	if fr.Clusters != nil {
+		m.clusters = fr.Clusters
+	}
+	m.rebuildClusters()
 	m.buildRows()
 	m.restoreCursor(prevKey)
+}
+
+// rebuildClusters flattens the fetched clusters into lookup maps. A session
+// named by two clusters resolves to the first in name order, deterministically —
+// nothing forbids the overlap, so the view has to pick one.
+func (m *Model) rebuildClusters() {
+	m.clusterOf = map[string]string{}
+	m.clusterPos = map[string]int{}
+	ordered := append([]model.Cluster(nil), m.clusters...)
+	sort.SliceStable(ordered, func(i, j int) bool { return ordered[i].Name < ordered[j].Name })
+	for _, c := range ordered {
+		for i, it := range c.Members {
+			k := it.Host + "\x1f" + it.Name
+			if _, taken := m.clusterOf[k]; taken {
+				continue
+			}
+			m.clusterOf[k] = c.Name
+			m.clusterPos[k] = i + 1
+		}
+	}
 }
 
 // ordMap resolves "host\x1fname" to its manual 1-based position.
@@ -1369,11 +1516,22 @@ func (m *Model) applyFilterSort() {
 	// order; inside a group, sessions you placed by hand come first in that
 	// order, then everything else alphabetically — so a partly-ordered group
 	// still reads predictably. Sorting keys do not apply here.
-	if m.grouped {
+	switch m.mode {
+	case viewColors:
 		ord := m.ordMap()
 		rank := m.groupRank()
 		sort.SliceStable(rows, func(i, j int) bool {
 			return m.groupLess(rows[i], rows[j], rank, ord)
+		})
+		m.rows = rows
+		return
+	case viewClusters:
+		// A cluster's member order is its window layout, so the stored order is
+		// the display order; unclustered sessions collect under "" last. The
+		// sort keys stay inert here for the same reason they are in colors view.
+		rank := m.clusterRank()
+		sort.SliceStable(rows, func(i, j int) bool {
+			return m.clusterLess(rows[i], rows[j], rank)
 		})
 		m.rows = rows
 		return
@@ -1423,6 +1581,56 @@ func (m Model) groupRank() map[string]int {
 		rank[k] = i
 	}
 	return rank
+}
+
+// clusterName is a row's cluster, or "" for the unclustered bucket.
+func (m Model) clusterName(r row) string { return m.clusterOf[r.key()] }
+
+// clusterRank is cluster name -> display rank, alphabetically, with the
+// unclustered bucket last. Ranks come from the names themselves, not the slice
+// order, so the view does not depend on how the hub happened to send them.
+func (m Model) clusterRank() map[string]int {
+	names := make([]string, 0, len(m.clusters))
+	for _, c := range m.clusters {
+		names = append(names, c.Name)
+	}
+	sort.Strings(names)
+	rank := map[string]int{}
+	for i, n := range names {
+		rank[n] = i
+	}
+	return rank
+}
+
+// clusterLess orders the cluster view: clusters by name, then each cluster's
+// stored member order, then by session name. The stored order matters — a
+// cluster is a window layout, so listing it out of order would misrepresent it.
+func (m Model) clusterLess(a, b row, rank map[string]int) bool {
+	na, nb := m.clusterName(a), m.clusterName(b)
+	ra, okA := rank[na]
+	rb, okB := rank[nb]
+	if !okA {
+		ra = len(m.clusters) // unclustered last
+	}
+	if !okB {
+		rb = len(m.clusters)
+	}
+	if ra != rb {
+		return ra < rb
+	}
+	if na != nb {
+		return na < nb
+	}
+	pa, pb := m.clusterPos[a.key()], m.clusterPos[b.key()]
+	switch {
+	case pa > 0 && pb > 0 && pa != pb:
+		return pa < pb
+	case pa > 0 && pb == 0:
+		return true
+	case pb > 0 && pa == 0:
+		return false
+	}
+	return a.Name < b.Name
 }
 
 func (m Model) less() func(a, b row) bool {
@@ -1604,8 +1812,11 @@ func (m Model) viewList() string {
 	// views list the same rows in the same places, so this line is what says
 	// which one you are in.
 	ctx := sDim.Render("colors view · manual order") + sHead.Render("")
-	if !m.grouped {
+	switch m.mode {
+	case viewFlat:
 		ctx = sDim.Render("sort ") + sHead.Render(m.sortLabel())
+	case viewClusters:
+		ctx = sDim.Render("clusters view · dtc's own tabs") + sHead.Render("")
 	}
 	ctx += sDim.Render(fmt.Sprintf("  ·  %d sessions", sessions))
 	if m.tabHost != allTab {
@@ -1675,8 +1886,23 @@ func (m Model) viewList() string {
 		}
 		return head
 	}
+	clusterHead := func(key string, n, _ int) string {
+		label := key
+		if label == "" {
+			label = "no cluster"
+		}
+		head := sGroup.Render(pad("  ▤ "+label, 28)) +
+			sDim.Render(fmt.Sprintf("%d session%s", n, plural(n)))
+		if m.cur >= 0 && m.cur < len(m.rows) && m.clusterName(m.rows[m.cur]) == key && key != "" {
+			head += sDim.Render("   ·  m mirrors this window")
+		}
+		return head
+	}
 	switch {
-	case m.grouped:
+	case m.mode == viewClusters:
+		groupOf = func(r row) string { return m.clusterName(r) }
+		groupHead = clusterHead
+	case m.mode == viewColors:
 		groupOf = func(r row) string { return r.groupKey() }
 		groupHead = colorHead
 	case m.sort == 1 && !single:
@@ -1900,7 +2126,7 @@ func (m Model) footer() string {
 	}
 	caps := [][2]string{
 		{"enter", "attach"}, {"→", "preview"}, {"⇥", "host"}, {"V", "view"},
-		{"c", "color"}, {"n", "new"}, {"o", "open group"}, {"t", "tag"},
+		{"c", "color"}, {"n", "new"}, {"o", "open group"}, {"m", "mirror"}, {"t", "tag"},
 		{"r", "rename"}, {"K", "kill"}, {"/", "filter"},
 		{"1-5", "sort"}, {"S", "rev"}, {"P", "colors"}, {"?", "help"}, {"q", "quit"},
 	}
@@ -1966,11 +2192,13 @@ func (m Model) viewHelp() string {
 		"  s              cycle sort        S  reverse        R  force refresh",
 		"  H              show/hide client machines (hidden hosts)",
 		"",
-		head("two views — V switches"),
+		head("three views — V cycles"),
 		"  colors view    sessions under a heading per color, manual order only.",
 		"                 sorting keys do nothing here; arrange by hand.",
 		"  flat list      one list you can sort (1…5). The color is only the dot",
 		"                 on the left, not a sub-heading.",
+		"  clusters view  the tab groups dtc opened together, under a heading per",
+		"                 cluster. This is the only view m can mirror from.",
 		"",
 		head("working with color groups"),
 		"  c              set the selected session's color (also its tab emoji)",

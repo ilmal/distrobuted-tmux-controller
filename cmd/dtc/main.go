@@ -66,6 +66,14 @@ func main() {
 		err = cmdAttach(args)
 	case "new":
 		err = cmdNew(args)
+	case "n":
+		// `dtc n [HOST] NAME` — host-first shorthand for new, so creating and
+		// landing in a session on another machine is one short command.
+		err = cmdNewAlias(args)
+	case "mirror":
+		err = cmdMirror(args)
+	case "clusters":
+		err = cmdClusters(args)
 	case "kill":
 		err = cmdKill(args)
 	case "color":
@@ -93,14 +101,21 @@ func usage() {
 	fmt.Print(`dtc — distributed tmux controller
 
   dtc                 interactive dashboard (TUI)
-  dtc ls              fleet table (non-interactive)
-  dtc attach NAME     attach-or-create NAME on its host
-  dtc new NAME        create NAME on a host (--host, default local)
+  dtc ls              fleet table (non-interactive, --group cluster for clusters)
+  dtc NAME            connect to NAME (attach-or-create on its host)
+  dtc attach NAME     same, spelled out (--print shows the command)
+  dtc new NAME        create NAME on a host and attach (--host, --detach)
+  dtc n [HOST] NAME   same, host-first shorthand: dtc n main test
+  dtc mirror NAME     open a cluster's sessions as tabs here
+  dtc clusters        list window clusters
   dtc kill NAME       kill session
   dtc color NAME C    set session color (see palette below)
   dtc agent [--once]  heartbeat to the hub (daemon mode: systemd/cron)
   dtc hub             run the registry server
   dtc init            write a config template
+
+names are fleet-wide: a name any machine already has cannot be created again,
+so dtc NAME always lands in the same session no matter where you run it.
 
 config: ~/.config/dtc/config.toml (see config.example.toml in the repo)
 colors: ` + colorNames() + `
@@ -123,7 +138,7 @@ func cmdLs(args []string) error {
 	all := false
 	for i := 0; i < len(args); i++ {
 		switch args[i] {
-		case "--sort", "-s":
+		case "--sort", "-s", "--group", "-g":
 			i++
 			if i < len(args) {
 				sortMode = args[i]
@@ -136,9 +151,25 @@ func cmdLs(args []string) error {
 	if err != nil {
 		return err
 	}
+	// Cluster membership, by session key, so the cluster column and sort do not
+	// need to re-scan the cluster list per row.
+	clusterOf := map[string]string{}
+	clusterPos := map[string]int{}
+	for _, c := range fr.Clusters {
+		for i, m := range c.Members {
+			k := m.Host + "\x1f" + m.Name
+			if _, taken := clusterOf[k]; taken {
+				continue
+			}
+			clusterOf[k] = c.Name
+			clusterPos[k] = i + 1
+		}
+	}
 	type r struct {
 		model.Session
-		def colors.Def
+		def     colors.Def
+		cluster string
+		cpos    int
 	}
 	var rows []r
 	hidden := 0
@@ -152,7 +183,8 @@ func cmdLs(args []string) error {
 		}
 		shownHosts++
 		for _, s := range h.Sessions {
-			rows = append(rows, r{s, colors.For(s.Name, s.Color)})
+			k := h.Name + "\x1f" + s.Name
+			rows = append(rows, r{Session: s, def: colors.For(s.Name, s.Color), cluster: clusterOf[k], cpos: clusterPos[k]})
 		}
 	}
 	less := func(a, b r) bool { return a.Name < b.Name }
@@ -163,6 +195,22 @@ func cmdLs(args []string) error {
 		less = func(a, b r) bool { return a.Activity > b.Activity }
 	case "created":
 		less = func(a, b r) bool { return a.Created > b.Created }
+	case "cluster":
+		// Clusters by name, unclustered last, then the stored member order — the
+		// order the tabs were opened in, which is what the group means.
+		less = func(a, b r) bool {
+			an, bn := a.cluster, b.cluster
+			if (an == "") != (bn == "") {
+				return bn == "" // unclustered last
+			}
+			if an != bn {
+				return an < bn
+			}
+			if a.cpos != b.cpos {
+				return a.cpos < b.cpos
+			}
+			return a.Name < b.Name
+		}
 	default:
 		pi := func(n string) int {
 			for i, d := range colors.Palette {
@@ -179,7 +227,19 @@ func cmdLs(args []string) error {
 	sort.SliceStable(rows, func(i, j int) bool { return less(rows[i], rows[j]) })
 
 	now := time.Now()
-	fmt.Printf("%-2s %-24s %-14s %-3s %-5s %-12s %s\n", "", "SESSION", "HOST", "ATT", "ACT", "TAG", "PREVIEW")
+	// The cluster column only exists in cluster mode: adding it everywhere would
+	// re-flow a table people read by column position, and a cluster name means
+	// nothing when you did not ask for clusters.
+	inClusters := sortMode == "cluster"
+	header := "%-2s %-24s %-14s %-3s %-5s %-12s %s\n"
+	rowFmt := "%-2s %-24s %-14s %-3s %-5s %-12s %s\n"
+	if inClusters {
+		header = "%-2s %-24s %-14s %-16s %-3s %-5s %-12s %s\n"
+		rowFmt = "%-2s %-24s %-14s %-16s %-3s %-5s %-12s %s\n"
+		fmt.Printf(header, "", "SESSION", "HOST", "CLUSTER", "ATT", "ACT", "TAG", "PREVIEW")
+	} else {
+		fmt.Printf(header, "", "SESSION", "HOST", "ATT", "ACT", "TAG", "PREVIEW")
+	}
 	for _, rw := range rows {
 		// An uncolored dot stays bare — see colors.Def.Dot: colouring it would emit
 		// the invalid SGR parameter -1 and put a fake colour in the table.
@@ -192,10 +252,22 @@ func cmdLs(args []string) error {
 			att = "\x1b[32m✓\x1b[0m"
 		}
 		prev := strings.ReplaceAll(rw.Preview, "\n", " ")
-		fmt.Printf("%-2s %-24s %-14s %-3s %-5s %-12s %s\n",
+		if inClusters {
+			cl := rw.cluster
+			if cl == "" {
+				cl = "–"
+			}
+			fmt.Printf(rowFmt,
+				dot, trunc(rw.Name, 24), trunc(rw.Host, 14), trunc(cl, 16), att, rel(now.Sub(time.Unix(rw.Activity, 0))), trunc(rw.Tag, 12), prev)
+			continue
+		}
+		fmt.Printf(rowFmt,
 			dot, trunc(rw.Name, 24), trunc(rw.Host, 14), att, rel(now.Sub(time.Unix(rw.Activity, 0))), trunc(rw.Tag, 12), prev)
 	}
 	fmt.Printf("\n%d sessions on %d hosts · hub %s\n", len(rows), shownHosts, cfg.HubURL)
+	if inClusters {
+		fmt.Printf("(%d clusters — dtc mirror NAME to open one here)\n", len(fr.Clusters))
+	}
 	if hidden > 0 && !all {
 		fmt.Printf("(+%d on hidden hosts — dtc ls --all to show)\n", hidden)
 	}
@@ -310,28 +382,112 @@ func cmdAttach(args []string) error {
 		return err
 	}
 
-	var cmd *exec.Cmd
 	title := colors.For(sess.Name, sess.Color).Emoji + " " + sess.Name
-	if alias == "" {
-		cmd = tmux.AttachCmd(name)
-	} else {
-		cmd = exec.Command("ssh", "-t", "-o", "ConnectTimeout=8", alias,
-			"tmux new-session -A -s "+tmux.Quote(name))
+	if alias != "" {
 		title += " · " + sess.Host
 	}
 	if printOnly {
-		fmt.Println(strings.Join(cmd.Args, " "))
+		fmt.Println(strings.Join(landInSessionCmd(alias, name).Args, " "))
 		return nil
 	}
-	if os.Getenv("TMUX") == "" {
+	return landInSession(alias, name, title)
+}
+
+// landInSessionCmd builds the attach command for `name` via ssh `alias` ("" =
+// local) — what --print shows, and what landInSession execs from a bare
+// terminal.
+func landInSessionCmd(alias, name string) *exec.Cmd {
+	if alias == "" {
+		return tmux.AttachCmd(name)
+	}
+	return exec.Command("ssh", "-t", "-o", "ConnectTimeout=8", alias,
+		"tmux new-session -A -s "+tmux.Quote(name))
+}
+
+// landInSession puts the terminal on `name`, whatever the surroundings.
+//
+// From a bare terminal it execs the attach, replacing this process. From
+// inside tmux a local target must switch-client instead: `new-session -A`
+// refuses to run nested ("sessions should be nested with care"), which made
+// every dtc attach a silent no-op on machines whose terminal starts tmux for
+// every window (laptop). A remote target is still exec'd — over ssh it
+// becomes a client of this pane, exactly like a tab opened by `o`; its own
+// titles never reach the terminal through tmux, so the tab is named from here.
+func landInSession(alias, name, title string) error {
+	switch {
+	case alias == "" && os.Getenv("TMUX") != "":
+		return tmux.SwitchClient(name)
+	case os.Getenv("TMUX") != "":
+		_ = tmux.RetitleCurrentWindow(title)
+	default:
 		fmt.Fprintf(os.Stdout, "\x1b]2;%s\x07", title)
 	}
+	cmd := landInSessionCmd(alias, name)
 	return syscall.Exec(cmd.Path, cmd.Args, os.Environ())
+}
+
+// attachExec lands the terminal on the session `name` on `host` — used by the
+// create paths so `dtc new` connects instead of leaving the session detached.
+func attachExec(cfg *config.Config, host, name string) error {
+	alias, err := sshTarget(cfg, host)
+	if err != nil {
+		return err
+	}
+	title := colors.For(name, "").Emoji + " " + name
+	if alias != "" {
+		title += " · " + host
+	}
+	return landInSession(alias, name, title)
+}
+
+// createSession makes `name` on `host` without attaching, returning the ssh
+// alias it used ("" for local) so the caller can kick the agent. Names are
+// fleet-wide: a name any machine already has is refused, so `dtc NAME` always
+// lands in the same session no matter where it is run.
+func createSession(cfg *config.Config, host, name string) (string, error) {
+	if holder, taken := nameInUse(cfg, name); taken {
+		return "", fmt.Errorf("name %q already in use on %s — dtc names are fleet-wide (connect to it with: dtc %s)", name, holder, name)
+	}
+	alias, err := sshTarget(cfg, host)
+	if err != nil {
+		return "", err
+	}
+	if alias == "" {
+		if err := tmux.NewDetached(name); err != nil {
+			return "", err
+		}
+	} else {
+		out, e := exec.Command("ssh", "-o", "ConnectTimeout=8", alias,
+			"tmux new-session -d -s "+tmux.Quote(name)).CombinedOutput()
+		if e != nil {
+			return "", fmt.Errorf("%v: %s", e, strings.TrimSpace(string(out)))
+		}
+	}
+	kickAgent(cfg, host, alias)
+	return alias, nil
+}
+
+// nameInUse returns the host holding a fleet session called `name`. An
+// unreachable hub is not a reason to refuse creation — the target host's own
+// tmux still rejects a same-host duplicate on its own.
+func nameInUse(cfg *config.Config, name string) (string, bool) {
+	fr, err := client.FetchFleet(cfg)
+	if err != nil {
+		return "", false
+	}
+	for _, h := range fr.Host {
+		for _, s := range h.Sessions {
+			if s.Name == name {
+				return h.Name, true
+			}
+		}
+	}
+	return "", false
 }
 
 func cmdNew(args []string) error {
 	if len(args) == 0 {
-		return fmt.Errorf("usage: dtc new NAME [--host H]")
+		return fmt.Errorf("usage: dtc new NAME [--host H] [--detach]")
 	}
 	name := args[0]
 	cfg := loadConfig()
@@ -339,26 +495,60 @@ func cmdNew(args []string) error {
 	if host == "" {
 		host = cfg.Hostname
 	}
-	alias, err := sshTarget(cfg, host)
-	if err != nil {
+	if _, err := createSession(cfg, host, name); err != nil {
 		return err
 	}
-	if alias == "" {
-		err = tmux.NewDetached(name)
-	} else {
-		out, e := exec.Command("ssh", "-o", "ConnectTimeout=8", alias,
-			"tmux new-session -d -s "+tmux.Quote(name)).CombinedOutput()
-		err = e
-		if err != nil {
-			err = fmt.Errorf("%v: %s", err, strings.TrimSpace(string(out)))
+	if hasFlag(args, "--detach") {
+		fmt.Printf("created %s on %s\n", name, host)
+		return nil
+	}
+	fmt.Printf("created %s on %s\n", name, host)
+	return attachExec(cfg, host, name)
+}
+
+// cmdNewAlias is `dtc n [HOST] NAME` — host-first shorthand. With one argument
+// the host is local; with two, the first names the machine.
+func cmdNewAlias(args []string) error {
+	detach := hasFlag(args, "--detach")
+	var pos []string
+	for _, a := range args {
+		if a != "--detach" {
+			pos = append(pos, a)
 		}
 	}
-	if err != nil {
+	var name, host string
+	switch len(pos) {
+	case 1:
+		name = pos[0]
+	case 2:
+		host, name = pos[0], pos[1]
+	default:
+		return fmt.Errorf("usage: dtc n [HOST] NAME [--detach]")
+	}
+	cfg := loadConfig()
+	if host == "" {
+		host = cfg.Hostname
+	} else if _, err := sshTarget(cfg, host); err != nil {
 		return err
 	}
-	kickAgent(cfg, host, alias)
+	if _, err := createSession(cfg, host, name); err != nil {
+		return err
+	}
+	if detach {
+		fmt.Printf("created %s on %s\n", name, host)
+		return nil
+	}
 	fmt.Printf("created %s on %s\n", name, host)
-	return nil
+	return attachExec(cfg, host, name)
+}
+
+func hasFlag(args []string, flag string) bool {
+	for _, a := range args {
+		if a == flag {
+			return true
+		}
+	}
+	return false
 }
 
 func cmdKill(args []string) error {
@@ -460,6 +650,107 @@ func cmdColor(args []string) error {
 		return nil
 	}
 	fmt.Printf("color of %s: %s\n", name, color)
+	return nil
+}
+
+// cmdMirror rebuilds a cluster's window layout: one tab per member, in the
+// cluster's stored order, in the tmux session dtc is running inside. Members on
+// other machines become ssh-attached tabs, the same command `dtc attach` runs.
+func cmdMirror(args []string) error {
+	if len(args) == 0 {
+		return fmt.Errorf("usage: dtc mirror CLUSTER")
+	}
+	name := args[0]
+	cfg := loadConfig()
+	fr, err := client.FetchFleet(cfg)
+	if err != nil {
+		return err
+	}
+	var cluster *model.Cluster
+	for i := range fr.Clusters {
+		if fr.Clusters[i].Name == name {
+			cluster = &fr.Clusters[i]
+			break
+		}
+	}
+	if cluster == nil {
+		return fmt.Errorf("no cluster %q (see `dtc clusters`)", name)
+	}
+	if len(cluster.Members) == 0 {
+		return fmt.Errorf("cluster %q has no members", name)
+	}
+	// Resolve each member against the fleet for its color/title. A member whose
+	// host is offline still gets a tab if it has an ssh route — ssh is what
+	// reaches it, not the hub.
+	byKey := map[string]model.Session{}
+	for _, h := range fr.Host {
+		for _, s := range h.Sessions {
+			byKey[h.Name+"\x1f"+s.Name] = s
+		}
+	}
+	var tabs []tmux.Tab
+	var firstErr error
+	for _, it := range cluster.Members {
+		sess := byKey[it.Host+"\x1f"+it.Name]
+		sess.Name, sess.Host = it.Name, it.Host
+		alias, err := sshTarget(cfg, it.Host)
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		var cmd *exec.Cmd
+		title := colors.For(sess.Name, sess.Color).Emoji + " " + sess.Name
+		if alias == "" {
+			cmd = tmux.AttachWindowCmd(sess.Name)
+		} else {
+			cmd = exec.Command("ssh", "-t", "-o", "ConnectTimeout=8", alias,
+				"tmux new-session -A -s "+tmux.Quote(sess.Name))
+			title += " · " + it.Host
+		}
+		tabs = append(tabs, tmux.Tab{Cmd: cmd, Title: title})
+	}
+	into, inside := tmux.CurrentSession()
+	if !inside {
+		return fmt.Errorf("not inside tmux: run dtc mirror from a tmux pane")
+	}
+	opened, openErr := tmux.OpenTabs(into, tabs)
+	if openErr != nil && firstErr == nil {
+		firstErr = openErr
+	}
+	if opened == 0 && firstErr != nil {
+		return firstErr
+	}
+	noun := "tabs"
+	if opened == 1 {
+		noun = "tab"
+	}
+	fmt.Printf("mirrored %s — %d %s\n", name, opened, noun)
+	if firstErr != nil {
+		fmt.Printf("(some failed: %v)\n", firstErr)
+	}
+	return nil
+}
+
+// cmdClusters lists the fleet's window clusters: what dtc opened together, so a
+// layout can be found by name and replayed with `dtc mirror`.
+func cmdClusters(args []string) error {
+	cfg := loadConfig()
+	fr, err := client.FetchFleet(cfg)
+	if err != nil {
+		return err
+	}
+	if len(fr.Clusters) == 0 {
+		fmt.Println("no clusters — open a color group in the TUI (o) to record one")
+		return nil
+	}
+	for _, c := range fr.Clusters {
+		fmt.Printf("%s (%d)\n", c.Name, len(c.Members))
+		for _, m := range c.Members {
+			fmt.Printf("  %-24s %s\n", trunc(m.Name, 24), m.Host)
+		}
+	}
 	return nil
 }
 
@@ -598,11 +889,10 @@ hub_url = "http://HUB-IP-OR-HOST:7331"
 [hosts.%s]
 ssh = ""              # this machine
 
-[hosts.main]
-ssh = "main"
-
-[hosts.imlal-laptop]
-ssh = "imlal-laptop"
+# Add one table per other machine, keyed by the hostname its agent reports.
+# ssh = an ~/.ssh/config alias or user@host; empty means run tmux locally.
+# [hosts.other-host]
+# ssh = "other-host"
 `, host, host)
 	if err := os.MkdirAll(dirOf(path), 0o755); err != nil {
 		return err

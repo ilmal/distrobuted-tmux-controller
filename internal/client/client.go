@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
 	"time"
 
 	"github.com/ilmal/distrobuted-tmux-controller/internal/config"
@@ -72,6 +73,16 @@ func PutPalette(cfg *config.Config, entries []model.PaletteEntry) error {
 // PutOrder stores one color group's manual session ordering.
 func PutOrder(cfg *config.Config, o model.GroupOrder) error {
 	return request(cfg, http.MethodPut, "/api/v1/order", o, nil)
+}
+
+// PutCluster stores one window cluster's membership.
+func PutCluster(cfg *config.Config, c model.Cluster) error {
+	return request(cfg, http.MethodPut, "/api/v1/clusters", c, nil)
+}
+
+// DeleteCluster removes a window cluster by name.
+func DeleteCluster(cfg *config.Config, name string) error {
+	return request(cfg, http.MethodDelete, "/api/v1/clusters/"+url.PathEscape(name), nil, nil)
 }
 
 func PostHeartbeat(cfg *config.Config, hb model.Heartbeat) error {

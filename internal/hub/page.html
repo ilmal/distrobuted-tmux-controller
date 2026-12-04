@@ -36,6 +36,27 @@
 <h1>🧭 dtc — tmux fleet</h1>
 <div class="sub">{{.Total}} sessions · {{.Attached}} attached · {{len .Hosts}} hosts · refreshed {{.Now}}</div>
 {{if .Hidden}}<div class="hidden-note">{{.Hidden}} sessions on {{.HiddenHost}} client {{if eq .HiddenHost 1}}machine{{else}}machines{{end}} {{if .ShowAll}}shown — normally hidden{{else}}hidden{{end}} — <a href="{{if .ShowAll}}/{{else}}/?all=1{{end}}">{{if .ShowAll}}hide again{{else}}show all{{end}}</a></div>{{end}}
+{{if .Clusters}}
+<div class="host">
+  <h2><span class="dot" style="background:#afd7ff"></span> clusters <small>· window groups dtc opened together</small></h2>
+  {{range .Clusters}}
+  <div style="margin:6px 0">
+    <strong>{{.Name}}</strong>
+    <small class="sub">· {{len .Members}} tab(s) · {{.Hosts}} host(s)</small>
+    <table>
+      <tr><th></th><th>session</th><th>host</th></tr>
+      {{range .Members}}
+      <tr>
+        <td><span class="dot{{if .Dot}}{{else}} none{{end}}" style="background:{{.Dot}}"></span></td>
+        <td class="name">{{.Name}}</td>
+        <td>{{.Host}}{{if .Missing}} <small class="sub">· not in this view</small>{{end}}</td>
+      </tr>
+      {{end}}
+    </table>
+  </div>
+  {{end}}
+</div>
+{{end}}
 {{range .Hosts}}
 <div class="host">
   <h2><span class="dot{{if .Stale}} stale{{end}}" style="background:{{if .Hidden}}#8a8a8a{{else}}#87d787{{end}}"></span> {{.Name}}

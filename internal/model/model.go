@@ -92,10 +92,26 @@ type OrderedItem struct {
 	Name string `json:"name"`
 }
 
+// Cluster is a named set of sessions dtc opened together as tabs in one terminal
+// window. The terminal exposes no window API — Ghostty is a single process for
+// every window and its DBus objects carry no window properties — so dtc's own
+// record is the only authority on which sessions share a window. Fleet-wide like
+// the palette: a window's tabs span machines.
+type Cluster struct {
+	Name    string        `json:"name"`
+	Members []OrderedItem `json:"members"`
+}
+
+// ClusterList is the GET/PUT /api/v1/clusters payload.
+type ClusterList struct {
+	Clusters []Cluster `json:"clusters"`
+}
+
 // FleetResponse is the GET /api/v1/sessions payload.
 type FleetResponse struct {
-	Now    time.Time      `json:"now"`
-	Host   []Host         `json:"hosts"`
-	Order  []GroupOrder   `json:"order,omitempty"`
-	Colors []PaletteEntry `json:"colors,omitempty"`
+	Now      time.Time      `json:"now"`
+	Host     []Host         `json:"hosts"`
+	Order    []GroupOrder   `json:"order,omitempty"`
+	Colors   []PaletteEntry `json:"colors,omitempty"`
+	Clusters []Cluster      `json:"clusters,omitempty"`
 }
