@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="https://api.iconify.design/mdi:view-dashboard-outline.svg?color=%238b5cf6" width="88" height="88" alt="dtc logo">
+  <img src="site/logo.svg" width="88" height="88" alt="dtc logo">
 </p>
 
 <h1 align="center">dtc — distributed tmux controller</h1>
@@ -11,7 +11,9 @@
 </p>
 
 <p align="center">
-  <a href="#quick-start"><b>Quick start →</b></a>
+  <a href="https://dtc.ilmal.se"><b>Read the write-up →</b></a>
+  &nbsp;·&nbsp;
+  <a href="#quick-start">Quick start</a>
   &nbsp;·&nbsp;
   <a href="#architecture">Architecture</a>
   &nbsp;·&nbsp;
