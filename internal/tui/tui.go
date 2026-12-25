@@ -247,26 +247,32 @@ func New(cfg *config.Config) Model {
 	}
 }
 
-// enableExtendedKeys asks the terminal for extended-key reporting so Ctrl+Enter
-// stops sharing a byte with Enter and arrives as its own sequence:
-//   - \x1b[>1u   pushes the Kitty keyboard protocol (disambiguate) — honored
-//     directly by Ghostty and friends when dtc runs outside tmux
-//   - \x1b[>4;2m sets xterm modifyOtherKeys=2 — what tmux recognizes as the
-//     pane application's request (tmux ≥3.4 forwards extended keys only to
-//     apps that asked in this form; the Kitty push alone is not understood)
+// Extended-key reporting, so Ctrl+Enter stops sharing a byte with Enter and
+// arrives as its own sequence:
+//   - inside tmux: \x1b[>4;2m (xterm modifyOtherKeys=2) — what tmux recognizes
+//     as the pane application's request; it then forwards Ctrl+Enter as CSI-u.
+//     tmux translates every other key back to its legacy form, so the rest of
+//     the dashboard is unaffected (verified: Ctrl+C arrives as 0x03).
+//   - bare terminal: \x1b[>1u (Kitty keyboard protocol, disambiguate flag only)
+//     — Ctrl+Enter arrives as CSI-u while Ctrl+C, Esc and everything else keep
+//     their legacy bytes. Do NOT add modifyOtherKeys here: on a bare surface
+//     nothing translates it back and modifier keys break.
 //
-// Inside tmux both requests are intercepted and handled by tmux itself, so
-// nothing leaks to the outer terminal; outside tmux the Kitty push wins and
-// modifyOtherKeys is a no-op in practice. Both are restored on the way out so
-// the user's shell is left as we found it.
-const (
-	enableExtendedKeys  = "\x1b[>4;2m\x1b[>1u"
-	disableExtendedKeys = "\x1b[>4m\x1b[<u"
-)
+// Both are popped on exit — and popped around every exec (attach): a child
+// handed the tty (a remote tmux client running inside its own session) must
+// see a legacy terminal, or its tmux mangles the encoded keys.
+func extendedKeyEnable() string {
+	if os.Getenv("TMUX") != "" {
+		return "\x1b[>4;2m"
+	}
+	return "\x1b[>1u"
+}
+
+const disableExtendedKeys = "\x1b[>4m\x1b[<u"
 
 func extendedKeysCmd() tea.Cmd {
 	return func() tea.Msg {
-		fmt.Fprint(os.Stdout, enableExtendedKeys)
+		fmt.Fprint(os.Stdout, extendedKeyEnable())
 		return nil
 	}
 }
@@ -956,7 +962,15 @@ func (m Model) attachCmd(r row) tea.Cmd {
 		}
 		fmt.Fprintf(os.Stdout, "\x1b]2;%s\x07", title)
 	}
-	return tea.ExecProcess(cmd, func(err error) tea.Msg { return attachedMsg{err} })
+	// The child inherits the surface's keyboard mode, not dtc's wishes: pop the
+	// extended-key request before handing over (a remote tmux client would
+	// receive Kitty-encoded keys its own tmux may not understand) and push it
+	// back once the child is gone.
+	fmt.Fprint(os.Stdout, disableExtendedKeys)
+	return tea.ExecProcess(cmd, func(err error) tea.Msg {
+		fmt.Fprint(os.Stdout, extendedKeyEnable())
+		return attachedMsg{err}
+	})
 }
 
 // previewSnippet renders the heartbeat's cached snippet as the first thing the
