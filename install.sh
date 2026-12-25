@@ -61,7 +61,16 @@ if [[ "$AGENT_RUNNING" != "active" ]]; then
   echo "systemd user service unavailable — installed cron fallback"
 fi
 
-# 4. tmux: titles follow the session name + color emoji (Ghostty tabs)
+# 4. bash tab completion: `dtc gradr-<TAB>` lists matching fleet sessions.
+# bash-completion >= 2.11 auto-loads ~/.local/share/bash-completion/completions/
+# on first TAB, so no .bashrc edit is needed. Harmless on shells without it.
+if [[ -f "$(dirname "$0")/scripts/dtc-completion.bash" ]]; then
+  COMP_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/bash-completion/completions"
+  mkdir -p "$COMP_DIR"
+  install -m 644 "$(dirname "$0")/scripts/dtc-completion.bash" "$COMP_DIR/dtc"
+fi
+
+# 5. tmux: titles follow the session name + color emoji (Ghostty tabs)
 TMUXRC=~/.tmux.conf
 touch "$TMUXRC"
 if ! grep -q '# >>> dtc >>>' "$TMUXRC"; then

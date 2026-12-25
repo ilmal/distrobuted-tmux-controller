@@ -2,10 +2,12 @@
 package tui
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"os"
 	"os/exec"
+	"reflect"
 	"sort"
 	"strconv"
 	"strings"
@@ -16,6 +18,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 
+	"github.com/ilmal/distrobuted-tmux-controller/internal/attach"
 	"github.com/ilmal/distrobuted-tmux-controller/internal/client"
 	"github.com/ilmal/distrobuted-tmux-controller/internal/colors"
 	"github.com/ilmal/distrobuted-tmux-controller/internal/config"
@@ -30,6 +33,38 @@ type row struct {
 }
 
 func (r row) key() string { return r.Host + "\x1f" + r.Name }
+
+// ctrlEnterSeqs are the byte encodings of Ctrl+Enter once extended keys are
+// enabled. Without them a terminal sends the same CR byte for Enter and
+// Ctrl+Enter, so the two are indistinguishable:
+//   - \x1b[13;5u  Kitty keyboard protocol (codepoint 13 = CR, modifier 5 = Ctrl)
+//   - \x1b[27;5;13~  xterm modifyOtherKeys (what tmux forwards to the pane)
+var ctrlEnterSeqs = [][]byte{
+	[]byte("\x1b[13;5u"),
+	[]byte("\x1b[27;5;13~"),
+}
+
+// isCtrlEnter reports whether msg is a Ctrl+Enter keypress.
+//
+// bubbletea v1 reports an unrecognized CSI sequence as an unexported
+// `unknownCSISequenceMsg []byte`, so a direct msg.([]byte) does not match.
+// Checking by kind and bytes catches it without depending on that type.
+func isCtrlEnter(msg tea.Msg) bool {
+	if msg == nil {
+		return false
+	}
+	rv := reflect.ValueOf(msg)
+	if rv.Kind() != reflect.Slice || rv.Type().Elem().Kind() != reflect.Uint8 {
+		return false
+	}
+	b := rv.Bytes()
+	for _, seq := range ctrlEnterSeqs {
+		if bytes.Equal(b, seq) {
+			return true
+		}
+	}
+	return false
+}
 
 // groupKey is the color group a row belongs to ("" = uncolored).
 func (r row) groupKey() string { return r.def.Name }
@@ -212,14 +247,39 @@ func New(cfg *config.Config) Model {
 	}
 }
 
+// enableExtendedKeys asks the terminal for extended-key reporting so Ctrl+Enter
+// stops sharing a byte with Enter and arrives as its own sequence:
+//   - \x1b[>1u   pushes the Kitty keyboard protocol (disambiguate) — honored
+//     directly by Ghostty and friends when dtc runs outside tmux
+//   - \x1b[>4;2m sets xterm modifyOtherKeys=2 — what tmux recognizes as the
+//     pane application's request (tmux ≥3.4 forwards extended keys only to
+//     apps that asked in this form; the Kitty push alone is not understood)
+//
+// Inside tmux both requests are intercepted and handled by tmux itself, so
+// nothing leaks to the outer terminal; outside tmux the Kitty push wins and
+// modifyOtherKeys is a no-op in practice. Both are restored on the way out so
+// the user's shell is left as we found it.
+const (
+	enableExtendedKeys  = "\x1b[>4;2m\x1b[>1u"
+	disableExtendedKeys = "\x1b[>4m\x1b[<u"
+)
+
+func extendedKeysCmd() tea.Cmd {
+	return func() tea.Msg {
+		fmt.Fprint(os.Stdout, enableExtendedKeys)
+		return nil
+	}
+}
+
 func Run(cfg *config.Config) error {
 	p := tea.NewProgram(New(cfg), tea.WithAltScreen())
 	_, err := p.Run()
+	fmt.Fprint(os.Stdout, disableExtendedKeys)
 	return err
 }
 
 func (m Model) Init() tea.Cmd {
-	cmds := []tea.Cmd{fetchCmd(m.cfg), tickCmd()}
+	cmds := []tea.Cmd{fetchCmd(m.cfg), tickCmd(), extendedKeysCmd()}
 	if os.Getenv("TMUX") == "" {
 		cmds = append(cmds, tea.SetWindowTitle("🧭 dtc · fleet"))
 	}
@@ -292,7 +352,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.err != nil {
 			m.setErr("attach: " + msg.err.Error())
 		}
-		return m, fetchCmd(m.cfg)
+		// The child we attached through (a nested tmux client for remote
+		// sessions) resets terminal modes on exit, taking the extended-key
+		// request with it — ask again or Ctrl+Enter degrades to Enter.
+		return m, tea.Batch(fetchCmd(m.cfg), extendedKeysCmd())
 
 	case previewMsg:
 		if msg.err != nil {
@@ -369,6 +432,12 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.updatePreview(msg)
 	case 2:
 		return m.updateHelp(msg)
+	}
+	if isCtrlEnter(msg) {
+		if len(m.rows) > 0 {
+			return m, m.openTabCmd(m.rows[m.cur])
+		}
+		return m, nil
 	}
 	return m.updateList(msg)
 }
@@ -821,7 +890,7 @@ func (m Model) doTmux(host string, args ...string) error {
 		for i, a := range args {
 			quoted[i] = tmux.Quote(a)
 		}
-		cmd = exec.CommandContext(ctx, "ssh", "-o", "ConnectTimeout=8", alias, "tmux "+strings.Join(quoted, " "))
+		cmd = attach.SSHCmdContext(ctx, alias, "tmux "+strings.Join(quoted, " "), false)
 	} else {
 		cmd = exec.CommandContext(ctx, "tmux", args...)
 	}
@@ -843,7 +912,7 @@ func (m Model) kickAgent(host string) {
 	defer cancel()
 	var cmd *exec.Cmd
 	if remote {
-		cmd = exec.CommandContext(ctx, "ssh", "-o", "ConnectTimeout=8", alias, "bash -lc 'dtc agent --once' 2>/dev/null || true")
+		cmd = attach.SSHCmdContext(ctx, alias, "bash -lc 'dtc agent --once' 2>/dev/null || true", false)
 	} else {
 		self, err := os.Executable()
 		if err != nil {
@@ -874,8 +943,9 @@ func (m Model) attachCmd(r row) tea.Cmd {
 	}
 	var cmd *exec.Cmd
 	if remote {
-		cmd = exec.Command("ssh", "-t", "-o", "ConnectTimeout=8", alias,
-			"tmux new-session -A -s "+tmux.Quote(r.Name))
+		// The reconnect loop: a dropped link (laptop lid, network blip)
+		// re-attaches instead of leaving a dead pane.
+		cmd = attach.AttachExecCmd(alias, r.Name)
 	} else {
 		cmd = tmux.AttachCmd(r.Name)
 	}
@@ -913,8 +983,8 @@ func previewCmd(cfg *config.Config, r row) tea.Cmd {
 			}
 			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			defer cancel()
-			cmd := exec.CommandContext(ctx, "ssh", "-o", "ConnectTimeout=8", alias,
-				"tmux capture-pane -t "+tmux.Quote(r.Name)+" -p -S -3000")
+			cmd := attach.SSHCmdContext(ctx, alias,
+				"tmux capture-pane -t "+tmux.Quote(r.Name)+" -p -S -3000", false)
 			out, err = cmd.Output()
 		}
 		if err != nil {
@@ -1074,8 +1144,9 @@ func (m Model) tabsFor(members []row) []tmux.Tab {
 				tabs = append(tabs, tmux.Tab{Cmd: nil, Title: r.Name})
 				continue
 			}
-			cmd = exec.Command("ssh", "-t", "-o", "ConnectTimeout=8", alias,
-				"tmux new-session -A -s "+tmux.Quote(r.Name))
+			// The reconnect loop: the tab survives a dropped link instead of
+			// leaving a dead ssh pane.
+			cmd = attach.AttachExecCmd(alias, r.Name)
 		} else {
 			cmd = tmux.AttachWindowCmd(r.Name)
 		}
@@ -1132,6 +1203,33 @@ func (m Model) openGroupCmd(group string) tea.Cmd {
 			note += " (some failed)"
 		}
 		return actionMsg{note: note}
+	}
+}
+
+// openTabCmd opens the selected session as a new window (tab) immediately to
+// the right of the window dtc is running in, attached — one tab for one
+// session, so you can start sessions from the dashboard without leaving it.
+//
+// Unlike openGroupCmd (which opens a whole color group and records it as a
+// cluster), a single tab is not a named group and is not recorded: it is the
+// same act as `enter`, but planted in a neighbouring window instead of taking
+// over the terminal.
+func (m Model) openTabCmd(r row) tea.Cmd {
+	tabs := m.tabsFor([]row{r})
+	into, inside := tmux.CurrentSession()
+	return func() tea.Msg {
+		if !inside {
+			return actionMsg{err: fmt.Errorf("not inside tmux: run dtc in a tmux pane to open %s in a tab", r.Name)}
+		}
+		anchor, err := tmux.CurrentWindowID()
+		if err != nil {
+			anchor = into
+		}
+		opened, firstErr := tmux.OpenTabs(anchor, tabs)
+		if opened == 0 && firstErr != nil {
+			return actionMsg{err: firstErr}
+		}
+		return actionMsg{note: "opened " + r.Name + " in a new tab"}
 	}
 }
 
@@ -2125,7 +2223,7 @@ func (m Model) footer() string {
 		return sChipKey.Render(" "+m.inputMode+" ") + " " + m.input.View()
 	}
 	caps := [][2]string{
-		{"enter", "attach"}, {"→", "preview"}, {"⇥", "host"}, {"V", "view"},
+		{"enter", "attach"}, {"⌃↵", "new tab"}, {"→", "preview"}, {"⇥", "host"}, {"V", "view"},
 		{"c", "color"}, {"n", "new"}, {"o", "open group"}, {"m", "mirror"}, {"t", "tag"},
 		{"r", "rename"}, {"K", "kill"}, {"/", "filter"},
 		{"1-5", "sort"}, {"S", "rev"}, {"P", "colors"}, {"?", "help"}, {"q", "quit"},
@@ -2181,6 +2279,8 @@ func (m Model) viewHelp() string {
 		head("navigation"),
 		"  j/k or ↑/↓     move           g/G  top/bottom    pgup/pgdn  page",
 		"  enter          attach (local, or ssh to the owning host)",
+		"  ctrl+enter     open the selected session in a new tab to the right",
+		"                 (needs a terminal+tmux that forward extended keys)",
 		"",
 		head("view"),
 		"  ⇥ / ⇧⇥         next / previous host tab (0 = all hosts)",

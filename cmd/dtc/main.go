@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/ilmal/distrobuted-tmux-controller/internal/agent"
+	"github.com/ilmal/distrobuted-tmux-controller/internal/attach"
 	"github.com/ilmal/distrobuted-tmux-controller/internal/client"
 	"github.com/ilmal/distrobuted-tmux-controller/internal/colors"
 	"github.com/ilmal/distrobuted-tmux-controller/internal/config"
@@ -88,6 +89,11 @@ func main() {
 		fmt.Println("dtc " + version)
 	case "help", "--help", "-h":
 		usage()
+	case "__attach-loop":
+		// Hidden: remote attaches exec this instead of ssh directly, so a
+		// dropped link reconnects. Before default: bare `dtc <name>` is sugar
+		// for attach, and the loop name would otherwise be a session name.
+		err = cmdAttachLoop(args)
 	default:
 		// `dtc <name>` is sugar for attach
 		err = cmdAttach([]string{cmd})
@@ -400,8 +406,29 @@ func landInSessionCmd(alias, name string) *exec.Cmd {
 	if alias == "" {
 		return tmux.AttachCmd(name)
 	}
-	return exec.Command("ssh", "-t", "-o", "ConnectTimeout=8", alias,
-		"tmux new-session -A -s "+tmux.Quote(name))
+	return attach.AttachExecCmd(alias, name)
+}
+
+// cmdAttachLoop is the hidden __attach-loop <alias> <name> subcommand: attach
+// with a keepalive, and reconnect when the link drops. It deliberately does
+// not load the config — a broken config must never block reconnection.
+func cmdAttachLoop(args []string) error {
+	if len(args) != 2 {
+		return fmt.Errorf("usage: dtc __attach-loop <alias> <name>")
+	}
+	alias, name := args[0], args[1]
+	return attach.RunLoop(attach.LoopConfig{
+		Alias: alias,
+		Name:  name,
+		Attach: func(create bool) *exec.Cmd {
+			if create {
+				return attach.FirstAttemptCmd(alias, name)
+			}
+			return attach.ReattachCmd(alias, name)
+		},
+		ProbeFn: func() attach.ProbeResult { return attach.Probe(alias, name) },
+		Sleep:   time.Sleep,
+	})
 }
 
 // landInSession puts the terminal on `name`, whatever the surroundings.
@@ -457,8 +484,7 @@ func createSession(cfg *config.Config, host, name string) (string, error) {
 			return "", err
 		}
 	} else {
-		out, e := exec.Command("ssh", "-o", "ConnectTimeout=8", alias,
-			"tmux new-session -d -s "+tmux.Quote(name)).CombinedOutput()
+		out, e := attach.SSHCmd(alias, "tmux new-session -d -s "+tmux.Quote(name), false).CombinedOutput()
 		if e != nil {
 			return "", fmt.Errorf("%v: %s", e, strings.TrimSpace(string(out)))
 		}
@@ -573,8 +599,7 @@ func cmdKill(args []string) error {
 	if alias == "" {
 		err = tmux.Kill(name)
 	} else {
-		out, e := exec.Command("ssh", "-o", "ConnectTimeout=8", alias,
-			"tmux kill-session -t "+tmux.Quote(name)).CombinedOutput()
+		out, e := attach.SSHCmd(alias, "tmux kill-session -t "+tmux.Quote(name), false).CombinedOutput()
 		err = e
 		if err != nil {
 			err = fmt.Errorf("%v: %s", err, strings.TrimSpace(string(out)))
@@ -627,7 +652,7 @@ func cmdColor(args []string) error {
 		for i, a := range tmuxArgs {
 			quoted[i] = tmux.Quote(a)
 		}
-		out, e := exec.Command("ssh", "-o", "ConnectTimeout=8", alias, "tmux "+strings.Join(quoted, " ")).CombinedOutput()
+		out, e := attach.SSHCmd(alias, "tmux "+strings.Join(quoted, " "), false).CombinedOutput()
 		if e != nil {
 			return fmt.Errorf("%v: %s", e, strings.TrimSpace(string(out)))
 		}
@@ -705,8 +730,7 @@ func cmdMirror(args []string) error {
 		if alias == "" {
 			cmd = tmux.AttachWindowCmd(sess.Name)
 		} else {
-			cmd = exec.Command("ssh", "-t", "-o", "ConnectTimeout=8", alias,
-				"tmux new-session -A -s "+tmux.Quote(sess.Name))
+			cmd = attach.AttachExecCmd(alias, sess.Name)
 			title += " · " + it.Host
 		}
 		tabs = append(tabs, tmux.Tab{Cmd: cmd, Title: title})
@@ -763,7 +787,7 @@ func kickAgent(cfg *config.Config, host, alias string) {
 		}
 		cmd = exec.Command(self, "agent", "--once")
 	} else {
-		cmd = exec.Command("ssh", "-o", "ConnectTimeout=8", alias, "bash -lc 'dtc agent --once' 2>/dev/null || true")
+		cmd = attach.SSHCmd(alias, "bash -lc 'dtc agent --once' 2>/dev/null || true", false)
 	}
 	_ = cmd.Run()
 }

@@ -29,7 +29,10 @@ func fakeTmux(t *testing.T) string {
 	log := filepath.Join(dir, "argv")
 	count := filepath.Join(dir, "count")
 	script := "#!/bin/sh\n" +
-		"if [ \"$1\" = display-message ]; then echo uitest; exit 0; fi\n" +
+		"if [ \"$1\" = display-message ]; then\n" +
+		"  case \"$*\" in *'#{window_id}'*) echo '@7';; *) echo uitest;; esac\n" +
+		"  exit 0\n" +
+		"fi\n" +
 		"printf '%s\\n' \"$@\" >> " + log + "\n" +
 		"n=$(cat " + count + " 2>/dev/null || echo 0); n=$((n + 1)); echo $n > " + count + "\n" +
 		"printf '@%s\\n' \"$n\"\n"
@@ -531,14 +534,15 @@ func TestOpenGroupShellsOutForRemoteHosts(t *testing.T) {
 		t.Errorf("note should report the opened session: %q", msg.note)
 	}
 	got := recorded(t, log)
-	// The remote attach goes over ssh, with the remote command handed to the
-	// remote shell as one quoted argument.
-	if !strings.Contains(got, "ssh -t -o ConnectTimeout=8 web 'tmux new-session -A -s gamma'") {
-		t.Fatalf("remote member not opened over ssh:\n%s", got)
+	// The remote attach runs dtc's own reconnect loop (`__attach-loop`), so a
+	// dropped link re-attaches instead of leaving a dead pane. The loop's argv
+	// carries the host and the session.
+	if !strings.Contains(got, "__attach-loop web gamma") {
+		t.Fatalf("remote member not opened through the attach loop:\n%s", got)
 	}
 	// A foreign command carries no Env, so nothing may clear TMUX for it.
 	if strings.Contains(got, "env -u TMUX") {
-		t.Errorf("ssh window should not be wrapped:\n%s", got)
+		t.Errorf("remote window should not be wrapped:\n%s", got)
 	}
 }
 
@@ -939,5 +943,82 @@ func TestOpenGroupRecordsTheCluster(t *testing.T) {
 	}
 	if !strings.Contains(putBody, `"name":"alpha"`) || !strings.Contains(putBody, `"name":"beta"`) {
 		t.Fatalf("both members should be recorded: %s", putBody)
+	}
+}
+
+// rawCSI is a defined byte-slice type standing in for bubbletea's unexported
+// unknownCSISequenceMsg: the Ctrl+Enter handler checks by kind and bytes, so a
+// local byte-slice type exercises the same path.
+type rawCSI []byte
+
+func TestIsCtrlEnterMatchesTheCSIuSequence(t *testing.T) {
+	if !isCtrlEnter(rawCSI("\x1b[13;5u")) {
+		t.Fatal("CSI-u Ctrl+Enter was not recognised")
+	}
+	for _, other := range []tea.Msg{
+		tea.KeyMsg{Type: tea.KeyEnter},
+		rawCSI("\x1b[13;2u"), // Shift+Enter
+		rawCSI("\x1b[A"),
+		"not a sequence",
+		nil,
+	} {
+		if isCtrlEnter(other) {
+			t.Errorf("misidentified %v as Ctrl+Enter", other)
+		}
+	}
+}
+
+func TestCtrlEnterOpensSelectedSessionInANewTabToTheRight(t *testing.T) {
+	log := fakeTmux(t)
+	t.Setenv("TMUX", "/tmp/probe.sock,4242,0")
+
+	m := testModel()
+	// Cursor on alpha (first row), then Ctrl+Enter in the list view.
+	next, cmd := m.Update(rawCSI("\x1b[13;5u"))
+	if cmd == nil {
+		t.Fatal("Ctrl+Enter produced no command")
+	}
+	msg, ok := cmd().(actionMsg)
+	if !ok {
+		t.Fatalf("expected an actionMsg, got %T", msg)
+	}
+	if msg.err != nil {
+		t.Fatalf("unexpected error: %v", msg.err)
+	}
+	if !strings.Contains(msg.note, "alpha") {
+		t.Errorf("note should name the opened session: %q", msg.note)
+	}
+	_ = next
+	got := recorded(t, log)
+	// Opens exactly one window, anchored right after dtc's own window (@7 from
+	// the fake), on the socket dtc is running on, with TMUX cleared for the pane.
+	if n := strings.Count(got, "new-window"); n != 1 {
+		t.Errorf("expected one new window, saw %d:\n%s", n, got)
+	}
+	if !strings.Contains(got, "-a\n-t\n@7\n") {
+		t.Errorf("window should anchor right after the current window @7:\n%s", got)
+	}
+	if !strings.Contains(got, "env -u TMUX tmux new-session -A -s alpha") {
+		t.Errorf("should attach to alpha with TMUX cleared:\n%s", got)
+	}
+	if strings.Contains(got, "beta") || strings.Contains(got, "gamma") {
+		t.Errorf("only the selected session should open:\n%s", got)
+	}
+}
+
+func TestCtrlEnterOutsideTmuxExplainsItself(t *testing.T) {
+	fakeTmux(t)
+	t.Setenv("TMUX", "")
+
+	_, cmd := testModel().Update(rawCSI("\x1b[13;5u"))
+	if cmd == nil {
+		t.Fatal("Ctrl+Enter produced no command")
+	}
+	msg, ok := cmd().(actionMsg)
+	if !ok {
+		t.Fatalf("expected an actionMsg, got %T", msg)
+	}
+	if msg.err == nil || !strings.Contains(msg.err.Error(), "tmux") {
+		t.Fatalf("want a message about needing tmux, got %v", msg.err)
 	}
 }

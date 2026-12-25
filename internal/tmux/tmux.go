@@ -110,6 +110,31 @@ func CurrentSession() (string, bool) {
 	return name, true
 }
 
+// CurrentWindowID returns the id (e.g. "@3") of the tmux window this process
+// runs in, or "" and an error when it is not running inside tmux.
+//
+// Targeting $TMUX_PANE matters: display-message without -t answers for the
+// client's current window, not this pane's, so a process in a background
+// window would get another window's id.
+func CurrentWindowID() (string, error) {
+	if os.Getenv("TMUX") == "" {
+		return "", fmt.Errorf("not inside tmux")
+	}
+	args := []string{"display-message", "-p"}
+	if pane := os.Getenv("TMUX_PANE"); pane != "" {
+		args = append(args, "-t", pane)
+	}
+	out, err := run(append(args, "#{window_id}")...)
+	if err != nil {
+		return "", err
+	}
+	id := strings.TrimSpace(out)
+	if id == "" {
+		return "", fmt.Errorf("tmux reported no window id")
+	}
+	return id, nil
+}
+
 // AttachWindowCmd builds the command that attaches `session` inside a window
 // that is already running in this tmux session.
 //

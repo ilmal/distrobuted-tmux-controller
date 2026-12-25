@@ -146,6 +146,73 @@ func TestOpenWindowLeavesAForeignCommandAlone(t *testing.T) {
 	}
 }
 
+// --- CurrentWindowID ---
+
+// fakeTmuxPrinting is fakeTmux with a fixed stdout, for the query helpers that
+// parse tmux's answer.
+func fakeTmuxPrinting(t *testing.T, out string) string {
+	t.Helper()
+	dir := t.TempDir()
+	log := filepath.Join(dir, "argv")
+	script := "#!/bin/sh\nprintf '%s\\n' \"$@\" > " + log + "\nprintf '" + out + "'\n"
+	if err := os.WriteFile(filepath.Join(dir, "tmux"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	return log
+}
+
+func TestCurrentWindowID(t *testing.T) {
+	log := fakeTmuxPrinting(t, ` @7`+"\n")
+	t.Setenv("TMUX", "/tmp/probe.sock,4242,0")
+	t.Setenv("TMUX_PANE", "")
+
+	id, err := CurrentWindowID()
+	if err != nil {
+		t.Fatalf("current window id: %v", err)
+	}
+	if id != "@7" {
+		t.Errorf("window id = %q, want %q", id, "@7")
+	}
+	got := recorded(t, log)
+	if !strings.Contains(got, "display-message\n-p\n") || !strings.Contains(got, "#{window_id}\n") {
+		t.Errorf("unexpected display-message argv:\n%s", got)
+	}
+}
+
+// With TMUX_PANE set, the query targets this pane: display-message without -t
+// answers for the client's current window, which is wrong for a process in a
+// background window.
+func TestCurrentWindowIDTargetsThePane(t *testing.T) {
+	log := fakeTmuxPrinting(t, `@7`+"\n")
+	t.Setenv("TMUX", "/tmp/probe.sock,4242,0")
+	t.Setenv("TMUX_PANE", "%3")
+
+	id, err := CurrentWindowID()
+	if err != nil {
+		t.Fatalf("current window id: %v", err)
+	}
+	if id != "@7" {
+		t.Errorf("window id = %q, want %q", id, "@7")
+	}
+	if got := recorded(t, log); !strings.Contains(got, "-t\n%3\n") {
+		t.Errorf("display-message is not pinned to the pane:\n%s", got)
+	}
+}
+
+func TestCurrentWindowIDOutsideTmux(t *testing.T) {
+	t.Setenv("TMUX", "")
+	t.Setenv("TMUX_PANE", "")
+
+	id, err := CurrentWindowID()
+	if err == nil {
+		t.Fatalf("expected an error outside tmux, got id %q", id)
+	}
+	if id != "" {
+		t.Errorf("id = %q, want empty", id)
+	}
+}
+
 // --- OpenTabs ---
 
 // fakeTmuxSeq is fakeTmux for the chaining tests: it APPENDS every call to one
@@ -221,6 +288,32 @@ func TestOpenTabsChainsInOrder(t *testing.T) {
 	}
 	if strings.Index(got, "one") > strings.Index(got, "two") {
 		t.Errorf("tabs opened out of order:\n%s", got)
+	}
+}
+
+// Opening a group next to the current window: the anchor is a window id like
+// "@7", not a session name. The first tab lands right after it and each later
+// tab chains after the window the previous one opened.
+func TestOpenTabsAcceptsWindowAnchor(t *testing.T) {
+	log := fakeTmuxSeq(t, 0)
+	t.Setenv("TMUX", "")
+
+	opened, err := OpenTabs("@7", []Tab{
+		{Cmd: AttachWindowCmd("one"), Title: "one"},
+		{Cmd: AttachWindowCmd("two"), Title: "two"},
+	})
+	if err != nil {
+		t.Fatalf("open tabs: %v", err)
+	}
+	if opened != 2 {
+		t.Fatalf("opened %d, want 2", opened)
+	}
+	got := recorded(t, log)
+	if !strings.Contains(got, "-a\n-t\n@7\n") {
+		t.Errorf("first tab is not anchored to the current window id:\n%s", got)
+	}
+	if !strings.Contains(got, "-a\n-t\n@1\n") {
+		t.Errorf("second tab is not chained to the first window:\n%s", got)
 	}
 }
 

@@ -115,6 +115,7 @@ manual order you control, a live pane preview, and one-key attach.
 | | |
 |---|---|
 | `enter` | attach (local tmux, or ssh + `tmux new-session -A`) |
+| `ctrl+enter` | open the selected session as a new tab, immediately to the right of this one (needs a terminal + tmux that forward extended keys) |
 | `→` / `←` | live pane preview (3000 lines, scrollable) / back |
 | `c` / `t` / `r` | set color / tag / rename (applies on the owning host) |
 | `n` / `K` | new session on any host / kill (with confirm) |
