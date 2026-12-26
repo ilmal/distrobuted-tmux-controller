@@ -822,14 +822,14 @@ func (m Model) updateList(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, textinput.Blink
 	case "s":
 		m.sort = (m.sort + 1) % 5
-		m.applyFilterSort()
+		m.sortFromAnyView()
 		m.cur = 0
 	case "S":
 		m.desc = !m.desc
-		m.applyFilterSort()
+		m.sortFromAnyView()
 	case "1", "2", "3", "4", "5":
 		m.sort = int(key.String()[0] - '1')
-		m.applyFilterSort()
+		m.sortFromAnyView()
 		m.cur = 0
 	case "tab", "]":
 		m.cycleTab(1)
@@ -1607,6 +1607,20 @@ func (m *Model) cycleTab(delta int) {
 func (m *Model) setTab(host string) {
 	m.tabHost = host
 	m.cur = 0
+	m.applyFilterSort()
+}
+
+// sortFromAnyView applies a sort key pressed in any view. The colors and
+// clusters views have a fixed order (manual / window layout) that a sort key
+// cannot reorder, so pressing one there switches to the flat list with that
+// sort applied — otherwise the key would be silently inert, which reads as
+// "sorting is broken". V still cycles back.
+func (m *Model) sortFromAnyView() {
+	if m.mode != viewFlat {
+		m.mode = viewFlat
+		m.status = "flat list — sorting by " + m.sortLabel()
+		m.statusAt = time.Now()
+	}
 	m.applyFilterSort()
 }
 

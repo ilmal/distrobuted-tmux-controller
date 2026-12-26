@@ -1022,3 +1022,44 @@ func TestCtrlEnterOutsideTmuxExplainsItself(t *testing.T) {
 		t.Fatalf("want a message about needing tmux, got %v", msg.err)
 	}
 }
+
+// Pressing a sort key in the colors view (the default) used to set m.sort but
+// leave the list untouched, because the colors view order is manual — the key
+// looked broken. It must switch to the flat list with that sort applied.
+func TestSortKeySwitchesFromColorsViewToFlat(t *testing.T) {
+	m := testModel()
+	if m.mode != viewColors {
+		t.Fatalf("default mode = %v, want viewColors", m.mode)
+	}
+	now := time.Now()
+	m.fleet = []model.Host{{Name: "node1", LastSeen: now, Sessions: []model.Session{
+		{Name: "beta", Host: "node1", Color: "red", Activity: now.Add(-time.Hour).Unix()},
+		{Name: "alpha", Host: "node1", Color: "red", Activity: now.Unix()},
+	}}}
+	m.buildRows()
+
+	next, _ := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("s")})
+	got := next.(Model)
+	if got.mode != viewFlat {
+		t.Fatalf("mode after s = %v, want viewFlat", got.mode)
+	}
+	if got.sort != 1 {
+		t.Fatalf("sort after s = %d, want 1 (host)", got.sort)
+	}
+
+	// A numeric key also switches and applies its sort (3 = activity, newest first).
+	next, _ = got.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("3")})
+	got = next.(Model)
+	if got.mode != viewFlat || got.sort != 2 {
+		t.Fatalf("after 3: mode=%v sort=%d, want viewFlat / 2", got.mode, got.sort)
+	}
+	if len(got.rows) != 2 || got.rows[0].Name != "alpha" {
+		t.Fatalf("activity sort put %v first, want alpha (newest)", got.rows)
+	}
+
+	// V still cycles out of the flat list back to colors.
+	next, _ = got.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("V")})
+	if next.(Model).mode != viewClusters {
+		t.Fatalf("V from flat = %v, want viewClusters", next.(Model).mode)
+	}
+}
