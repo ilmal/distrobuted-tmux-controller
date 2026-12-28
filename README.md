@@ -109,13 +109,17 @@ stale-host pruning) so no caller can grow the state file without limit.
 
 ## The dashboard
 
-`dtc` opens the fleet. A tab per machine (plus `all`), colour groups with a
-manual order you control, a live pane preview, and one-key attach.
+`dtc` opens the fleet on the flat list sorted by most recent activity first —
+the newest thing you touched is the first row. A tab per machine (plus `all`),
+colour groups with a manual order you control (`V`), a live pane preview, and
+one-key attach. In the flat list the cursor stays on its row across refreshes,
+so an opened session floating to the top shifts the rest up under you instead
+of yanking your selection.
 
 | | |
 |---|---|
 | `enter` | attach (local tmux, or ssh + `tmux new-session -A`) |
-| `ctrl+enter` | open the selected session in a new **Ghostty tab or window** (tab on Ghostty ≥1.2 via `+new-tab`, window on 1.1–1.3 via `+new-window`); outside Ghostty it falls back to a new tmux window. Ghostty must not eat the key: put `keybind = ctrl+enter=unbind` in `~/.config/ghostty/config` (Ghostty binds Ctrl+Enter to fullscreen by default). Finding the hosting surface reads the environment of dtc's own process — or, inside tmux, of the tmux client (`/proc`, Linux) — so on other OSes inside tmux it degrades to the tmux window. |
+| `ctrl+enter` | open the selected session in a new **Ghostty tab or window** (tab on Ghostty ≥1.2 via `+new-tab`, window on 1.1–1.3 via `+new-window`); outside Ghostty it falls back to a new tmux window. Focus and your row stay in dtc — repeated presses walk down the list, one session per press. Ghostty must not eat the key: put `keybind = ctrl+enter=unbind` in `~/.config/ghostty/config` (Ghostty binds Ctrl+Enter to fullscreen by default). Finding the hosting surface reads the environment of dtc's own process — or, inside tmux, of the tmux client (`/proc`, Linux) — so on other OSes inside tmux it degrades to the tmux window. |
 | `→` / `←` | live pane preview (3000 lines, scrollable) / back |
 | `c` / `t` / `r` | set color / tag / rename (applies on the owning host) |
 | `n` / `K` | new session on any host / kill (with confirm) |

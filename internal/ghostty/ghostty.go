@@ -72,7 +72,9 @@ func Available() bool {
 // OpenTab opens a new tab in the Ghostty window holding host.SurfaceID (0: the
 // focused surface) and runs argv in it, titled title. On Ghostty 1.3 and older
 // — whose CLI has no +new-tab action — it opens a new window instead. It
-// returns the kind of container opened: "tab" or "window".
+// returns the kind of container opened: "tab" or "window". Afterwards it asks
+// the app to re-present the hosting surface (best effort), so the terminal the
+// command was opened from keeps focus instead of dropping into the new tab.
 func OpenTab(host Host, title string, argv ...string) (string, error) {
 	kind, action := "window", "+new-window"
 	if hasNewTab() {
@@ -91,7 +93,30 @@ func OpenTab(host Host, title string, argv ...string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("ghostty %s: %v (%s)", action, err, strings.TrimSpace(string(out)))
 	}
+	_ = Refocus(host)
 	return kind, nil
+}
+
+// Refocus re-presents the surface the command was opened from: the +new-tab
+// action switches to the tab it created, and a dashboard firing repeated
+// Ctrl+Enter wants to stay put. The app's present-surface action takes the
+// surface id as a u64 (the same value GHOSTTY_SURFACE_ID exports); Ghostty's
+// org.gtk.Actions.Activate wraps it in an array of variants. Best effort —
+// needs gdbus and a surface id; a failure never fails the open.
+func Refocus(host Host) error {
+	if host.SurfaceID == 0 {
+		return nil
+	}
+	cmd := exec.Command("gdbus", "call", "--session",
+		"--dest", "com.mitchellh.ghostty",
+		"--object-path", "/com/mitchellh/ghostty",
+		"--method", "org.gtk.Actions.Activate",
+		"present-surface",
+		fmt.Sprintf("[<@t 0x%x>]", host.SurfaceID),
+		"{}")
+	cmd.Env = cliEnviron(os.Environ(), host)
+	_, err := cmd.CombinedOutput()
+	return err
 }
 
 var (

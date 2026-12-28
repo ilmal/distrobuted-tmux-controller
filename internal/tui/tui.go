@@ -151,7 +151,8 @@ type Model struct {
 	// palRename is the color key being renamed while inputMode == "palname".
 	palRename string
 	// pinCursor is a session key the cursor returns to after the next refresh
-	// (a reorder moves the row under the cursor).
+	// (a reorder moves the row under the cursor). It wins over the flat view's
+	// row anchoring, which is what the dashboard does on every other refresh.
 	pinCursor  string
 	confirmRow int
 
@@ -242,9 +243,13 @@ func New(cfg *config.Config) Model {
 		cfg:        cfg,
 		input:      ti,
 		confirmRow: -1,
-		mode:       viewColors, // colors view is the default; V cycles the rest
-		palette:    colors.DefaultPalette(),
-		cap:        map[string]string{},
+		// Open on the flat list sorted by most recent activity — "what was I
+		// just in" is the first question a returning dashboard answers. V
+		// cycles to colors (manual groups) and clusters.
+		mode:    viewFlat,
+		sort:    2, // activity
+		palette: colors.DefaultPalette(),
+		cap:     map[string]string{},
 	}
 }
 
@@ -1474,12 +1479,18 @@ func (m Model) renameColorCmd(key, label string) tea.Cmd {
 // ---- fleet loading ----
 
 func (m *Model) loadFleet(fr *model.FleetResponse) {
+	// prevKey is the session the cursor stands on in the OLD rows — captured
+	// before the fleet is replaced, so colors/clusters views can keep
+	// following the same session through a reorder.
 	prevKey := ""
 	if m.cur >= 0 && m.cur < len(m.rows) {
 		prevKey = m.rows[m.cur].key()
 	}
+	// A deliberate keep (set by rename/color actions) follows its session and
+	// wins over everything below.
+	follow := ""
 	if m.pinCursor != "" {
-		prevKey = m.pinCursor
+		follow = m.pinCursor
 		m.pinCursor = ""
 	}
 	m.fleet = fr.Host
@@ -1497,6 +1508,26 @@ func (m *Model) loadFleet(fr *model.FleetResponse) {
 	}
 	m.rebuildClusters()
 	m.buildRows()
+	if follow != "" {
+		m.restoreCursor(follow)
+		return
+	}
+	if m.mode == viewFlat {
+		// The flat list anchors the cursor to its ROW across refreshes: a
+		// session opened with Ctrl+Enter floats to the top of the activity
+		// sort once its attach lands, everything below shifts up one line,
+		// and standing on the same line means the next Ctrl+Enter opens the
+		// next session down the list.
+		if m.cur > len(m.rows)-1 {
+			m.cur = len(m.rows) - 1
+		}
+		if m.cur < 0 {
+			m.cur = 0
+		}
+		return
+	}
+	// Colors and clusters views have a stable manual order; keep following the
+	// same session across refreshes there.
 	m.restoreCursor(prevKey)
 }
 
@@ -2368,8 +2399,9 @@ func (m Model) viewHelp() string {
 		"  j/k or ↑/↓     move           g/G  top/bottom    pgup/pgdn  page",
 		"  enter          attach (local, or ssh to the owning host)",
 		"  ctrl+enter     open the selected session in a new Ghostty tab/window",
-		"                 (falls back to a new tmux window; ghostty needs",
-		"                  `keybind = ctrl+enter=unbind` in its config)",
+		"                 — focus and your row stay here, so repeated presses",
+		"                 walk down the list (non-Ghostty: a new tmux window;",
+		"                 ghostty needs `keybind = ctrl+enter=unbind`)",
 		"",
 		head("view"),
 		"  ⇥ / ⇧⇥         next / previous host tab (0 = all hosts)",

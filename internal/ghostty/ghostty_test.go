@@ -116,7 +116,9 @@ func TestCLIEnvironDropsSurfaceIDWhenUnknown(t *testing.T) {
 
 // fakeGhostty puts a stand-in ghostty on PATH. It records its argv (one per
 // line) to argvFile and its environment to envFile; +help prints helpText.
-func fakeGhostty(t *testing.T, helpText string, exitCode int) (argvFile, envFile string) {
+// A stand-in gdbus lands next to argvFile (recorded to "gdbus"), so OpenTab's
+// best-effort refocus never reaches a real bus.
+func fakeGhostty(t *testing.T, helpText string, exitCode int) (argvFile, envFile, gdbusFile string) {
 	t.Helper()
 	ResetProbe()
 	t.Cleanup(ResetProbe)
@@ -136,8 +138,13 @@ func fakeGhostty(t *testing.T, helpText string, exitCode int) (argvFile, envFile
 	if err := os.WriteFile(filepath.Join(dir, "ghostty"), []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
+	gdbusFile = filepath.Join(dir, "gdbus-calls")
+	gdbus := "#!/bin/sh\nprintf '%s\\n' \"$@\" > " + shq(gdbusFile) + "\nexit " + strconv.Itoa(exitCode) + "\n"
+	if err := os.WriteFile(filepath.Join(dir, "gdbus"), []byte(gdbus), 0o755); err != nil {
+		t.Fatal(err)
+	}
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
-	return argvFile, envFile
+	return argvFile, envFile, gdbusFile
 }
 
 func shq(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
@@ -155,7 +162,7 @@ const helpWithNewTab = "Available actions:\n  +new-window\n  +new-tab\n"
 const helpOldGhostty = "Available actions:\n  +new-window\n"
 
 func TestOpenTabUsesNewTabOnGhostty14(t *testing.T) {
-	argvFile, envFile := fakeGhostty(t, helpWithNewTab, 0)
+	argvFile, envFile, _ := fakeGhostty(t, helpWithNewTab, 0)
 	host := Host{SurfaceID: 0xabc, Env: []string{"DISPLAY=:0", "DBUS_SESSION_BUS_ADDRESS=unix:path=/bus"}}
 
 	kind, err := OpenTab(host, "🟢 alpha · main", "bash", "-lc", "dtc attach alpha --host main; exec bash")
@@ -179,7 +186,7 @@ func TestOpenTabUsesNewTabOnGhostty14(t *testing.T) {
 }
 
 func TestOpenTabOmitsSurfaceIDWhenUnknown(t *testing.T) {
-	argvFile, _ := fakeGhostty(t, helpWithNewTab, 0)
+	argvFile, _, _ := fakeGhostty(t, helpWithNewTab, 0)
 	if _, err := OpenTab(Host{}, "alpha", "bash", "-lc", "dtc attach alpha --host main; exec bash"); err != nil {
 		t.Fatal(err)
 	}
@@ -191,7 +198,7 @@ func TestOpenTabOmitsSurfaceIDWhenUnknown(t *testing.T) {
 }
 
 func TestOpenTabFallsBackToNewWindowOnOldGhostty(t *testing.T) {
-	argvFile, _ := fakeGhostty(t, helpOldGhostty, 0)
+	argvFile, _, _ := fakeGhostty(t, helpOldGhostty, 0)
 	kind, err := OpenTab(Host{SurfaceID: 0xabc}, "alpha", "bash", "-lc", "dtc attach alpha --host main; exec bash")
 	if err != nil {
 		t.Fatalf("OpenTab: %v", err)
@@ -221,6 +228,51 @@ func TestOpenTabReportsGhosttyFailure(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "ghostty") {
 		t.Errorf("error should name ghostty: %v", err)
+	}
+}
+
+// Opening a tab steals focus; the app's present-surface action gives it back
+// to the surface the command was opened from.
+func TestOpenTabRefocusesTheHostingSurface(t *testing.T) {
+	_, _, gdbusFile := fakeGhostty(t, helpWithNewTab, 0)
+	host := Host{SurfaceID: 0xabc, Env: []string{"DBUS_SESSION_BUS_ADDRESS=unix:path=/bus"}}
+	if _, err := OpenTab(host, "alpha", "bash", "-lc", "x"); err != nil {
+		t.Fatal(err)
+	}
+	calls := readLines(t, gdbusFile)
+	joined := strings.Join(calls, "\x00")
+	for _, want := range []string{"--dest", "com.mitchellh.ghostty", "org.gtk.Actions.Activate", "present-surface", "[<@t 0xabc>]"} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("gdbus call missing %q:\n%s", want, joined)
+		}
+	}
+}
+
+func TestRefocusSkipsWithoutASurfaceID(t *testing.T) {
+	_, _, gdbusFile := fakeGhostty(t, helpWithNewTab, 0)
+	if err := Refocus(Host{}); err != nil {
+		t.Fatalf("Refocus without a surface id should be a no-op, got %v", err)
+	}
+	if _, err := os.Stat(gdbusFile); !os.IsNotExist(err) {
+		t.Error("gdbus should not have been called without a surface id")
+	}
+}
+
+// A failed refocus must never turn a successful open into an error.
+func TestOpenTabSucceedsEvenIfRefocusFails(t *testing.T) {
+	dir := t.TempDir()
+	fakeGhostty(t, helpWithNewTab, 0)
+	gdb := "#!/bin/sh\nexit 3\n"
+	if err := os.WriteFile(filepath.Join(dir, "gdbus"), []byte(gdb), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	kind, err := OpenTab(Host{SurfaceID: 0xabc}, "alpha", "bash", "-lc", "x")
+	if err != nil {
+		t.Fatalf("OpenTab must succeed despite a failed refocus: %v", err)
+	}
+	if kind != "tab" {
+		t.Errorf("kind = %q, want tab", kind)
 	}
 }
 

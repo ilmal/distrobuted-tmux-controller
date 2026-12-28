@@ -797,17 +797,23 @@ func clusterModel(t *testing.T) *Model {
 	return m
 }
 
-// V cycles three views now, not two.
+// The dashboard opens on the flat list sorted by most recent activity — the
+// first thing a returning session answers is "what was I just in". V cycles
+// three views and wraps back to it.
 func TestViewCyclesThreeModes(t *testing.T) {
-	m := sized(testModel())
-	if m.mode != viewColors {
-		t.Fatalf("default mode = %d, want viewColors", m.mode)
+	m := New(&config.Config{})
+	m.fleet = testModel().fleet
+	m.buildRows()
+	if m.mode != viewFlat {
+		t.Fatalf("default mode = %d, want viewFlat", m.mode)
+	}
+	if m.sort != 2 {
+		t.Fatalf("default sort = %d, want activity", m.sort)
 	}
 	seen := map[viewMode]bool{m.mode: true}
 	for i := 0; i < 2; i++ {
 		next, _ := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("V")})
-		mv := next.(Model)
-		m = &mv
+		m = next.(Model)
 		seen[m.mode] = true
 	}
 	if len(seen) != 3 {
@@ -815,8 +821,8 @@ func TestViewCyclesThreeModes(t *testing.T) {
 	}
 	// The third press returns to the start.
 	next, _ := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("V")})
-	if got := next.(Model); got.mode != viewColors {
-		t.Fatalf("V did not wrap around: mode = %d, want viewColors", got.mode)
+	if got := next.(Model); got.mode != viewFlat {
+		t.Fatalf("V did not wrap around: mode = %d, want viewFlat", got.mode)
 	}
 }
 
@@ -1273,6 +1279,104 @@ func TestCtrlEnterOnBareGhosttyWithoutCLIExplainsItself(t *testing.T) {
 	}
 }
 
+// The flat list anchors the cursor to its ROW across refreshes: a session
+// opened with Ctrl+Enter floats to the top of the activity sort once its
+// attach lands, everything below shifts up one line, and standing on the same
+// line means the next Ctrl+Enter opens the next session down the list. The
+// cursor does NOT chase the opened session to the top.
+func TestFlatListKeepsTheCursorRowAcrossRefreshes(t *testing.T) {
+	m := testModel()
+	m.mode = viewFlat
+	m.sort = 2 // activity, newest first
+	m.buildRows()
+	if len(m.rows) != 3 || m.rows[0].Name != "alpha" {
+		t.Fatalf("unexpected rows: %v", m.rows)
+	}
+	m.cur = 1 // standing on beta
+
+	// A refresh where beta was just attached, so it floats to the top.
+	now := time.Now()
+	m.loadFleet(&model.FleetResponse{Host: []model.Host{
+		{Name: "node1", LastSeen: now, Sessions: []model.Session{
+			{Name: "beta", Host: "node1", Activity: now.Unix() + 500},
+			{Name: "alpha", Host: "node1", Activity: now.Unix() + 300},
+		}},
+		{Name: "web", LastSeen: now, Sessions: []model.Session{
+			{Name: "gamma", Host: "web", Activity: now.Unix() + 100},
+		}},
+	}})
+	if m.cur != 1 {
+		t.Fatalf("cursor moved to row %d, want to stay on 1", m.cur)
+	}
+	if got := m.rows[m.cur].Name; got != "alpha" {
+		t.Fatalf("row 1 now holds %q, want alpha (shifted down by beta floating up)", got)
+	}
+
+	// Shrinking fleets clamp instead of panicking.
+	m.loadFleet(&model.FleetResponse{Host: []model.Host{
+		{Name: "node1", LastSeen: now, Sessions: []model.Session{
+			{Name: "beta", Host: "node1", Activity: now.Unix() + 500},
+		}},
+	}})
+	if m.cur != 0 {
+		t.Fatalf("cursor = %d, want clamped to 0", m.cur)
+	}
+}
+
+// A deliberate keep still follows its session (a rename must not leave you on
+// a stranger), even against the flat view's row anchoring.
+func TestKeepStillFollowsTheSession(t *testing.T) {
+	m := testModel()
+	m.mode = viewFlat
+	m.sort = 2
+	m.buildRows()
+	m.cur = 1
+	m.pinCursor = "web\x1fgamma" // as rename/color actions set
+
+	now := time.Now()
+	m.loadFleet(&model.FleetResponse{Host: []model.Host{
+		{Name: "node1", LastSeen: now, Sessions: []model.Session{
+			{Name: "alpha", Host: "node1", Activity: now.Unix() + 300},
+			{Name: "beta", Host: "node1", Activity: now.Unix() + 200},
+		}},
+		{Name: "web", LastSeen: now, Sessions: []model.Session{
+			{Name: "gamma", Host: "web", Activity: now.Unix() + 100},
+		}},
+	}})
+	if m.rows[m.cur].Name != "gamma" {
+		t.Fatalf("cursor followed %q, want gamma", m.rows[m.cur].Name)
+	}
+}
+
+// Colors view keeps FOLLOWING THE SESSION across refreshes: its order only
+// changes when someone reorders (fleet-wide), and a reorder from another
+// machine must not land the selection on a stranger — unlike the flat view,
+// which anchors to the row.
+func TestColorsViewStillFollowsTheSession(t *testing.T) {
+	m := testModel()
+	if m.mode != viewColors {
+		t.Fatalf("mode = %v, want viewColors", m.mode)
+	}
+	m.buildRows()
+	m.cur = 1 // standing on beta
+
+	// Another machine reordered the uncolored group: beta is now first.
+	m.loadFleet(&model.FleetResponse{
+		Host: m.fleet,
+		Order: []model.GroupOrder{{Group: "", Items: []model.OrderedItem{
+			{Host: "node1", Name: "beta"},
+			{Host: "web", Name: "gamma"},
+			{Host: "node1", Name: "alpha"},
+		}}},
+	})
+	if m.rows[m.cur].Name != "beta" {
+		t.Fatalf("selection followed %q, want beta at its new position", m.rows[m.cur].Name)
+	}
+	if m.cur != 0 {
+		t.Fatalf("cursor = %d, want 0 (beta moved to the top)", m.cur)
+	}
+}
+
 // The keyboard request: inside tmux dtc asks for modifyOtherKeys=2; on a bare
 // terminal it asks for NOTHING — pushing the Kitty protocol there made Ghostty
 // 1.3.1 encode Num Lock into every key and the dashboard stopped moving.
@@ -1296,9 +1400,9 @@ func mustReadFile(t *testing.T, path string) []byte {
 	return b
 }
 
-// Pressing a sort key in the colors view (the default) used to set m.sort but
-// leave the list untouched, because the colors view order is manual — the key
-// looked broken. It must switch to the flat list with that sort applied.
+// Pressing a sort key in the colors view used to set m.sort but leave the
+// list untouched, because the colors view order is manual — the key looked
+// broken. It must switch to the flat list with that sort applied.
 func TestSortKeySwitchesFromColorsViewToFlat(t *testing.T) {
 	m := testModel()
 	if m.mode != viewColors {
