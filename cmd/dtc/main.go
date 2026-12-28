@@ -109,7 +109,7 @@ func usage() {
   dtc                 interactive dashboard (TUI)
   dtc ls              fleet table (non-interactive, --group cluster for clusters)
   dtc NAME            connect to NAME (attach-or-create on its host)
-  dtc attach NAME     same, spelled out (--print shows the command)
+  dtc attach NAME     same, spelled out (--print shows the command, --host H skips the lookup)
   dtc new NAME        create NAME on a host and attach (--host, --detach)
   dtc n [HOST] NAME   same, host-first shorthand: dtc n main test
   dtc mirror NAME     open a cluster's sessions as tabs here
@@ -356,22 +356,36 @@ func sshTarget(cfg *config.Config, host string) (string, error) {
 	return alias, nil
 }
 
-func cmdAttach(args []string) error {
-	printOnly := false
+// parseAttachArgs parses `dtc attach`'s flags: NAME, --print and --host H.
+// --host skips the fleet lookup, so the command works with the hub down.
+func parseAttachArgs(args []string) (name, host string, printOnly bool, err error) {
 	var names []string
-	for _, a := range args {
-		if a == "--print" {
+	for i := 0; i < len(args); i++ {
+		switch args[i] {
+		case "--print":
 			printOnly = true
-			continue
+		case "--host":
+			if i+1 >= len(args) {
+				return "", "", false, fmt.Errorf("usage: dtc attach NAME [--print] [--host H]")
+			}
+			i++
+			host = args[i]
+		default:
+			names = append(names, args[i])
 		}
-		names = append(names, a)
 	}
 	if len(names) != 1 {
-		return fmt.Errorf("usage: dtc attach NAME [--print]")
+		return "", "", false, fmt.Errorf("usage: dtc attach NAME [--print] [--host H]")
+	}
+	return names[0], host, printOnly, nil
+}
+
+func cmdAttach(args []string) error {
+	name, host, printOnly, err := parseAttachArgs(args)
+	if err != nil {
+		return err
 	}
 	cfg := loadConfig()
-	name := names[0]
-	host, _ := flagValue(args, "--host")
 	var sess model.Session
 	var ok bool
 	if host != "" {

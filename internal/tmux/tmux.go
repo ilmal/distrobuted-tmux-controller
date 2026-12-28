@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -99,7 +100,11 @@ func CurrentSession() (string, bool) {
 	if os.Getenv("TMUX") == "" {
 		return "", false
 	}
-	out, err := run("display-message", "-p", "#{session_name}")
+	args := []string{"display-message", "-p"}
+	if pane := os.Getenv("TMUX_PANE"); pane != "" {
+		args = append(args, "-t", pane)
+	}
+	out, err := run(append(args, "#{session_name}")...)
 	if err != nil {
 		return "", false
 	}
@@ -108,6 +113,45 @@ func CurrentSession() (string, bool) {
 		return "", false
 	}
 	return name, true
+}
+
+// ClientPID returns the pid of the tmux client attached to the session this
+// process runs in, or 0 when there is none (not inside tmux, no client
+// attached, or tmux does not report one). With several clients on the session
+// the most recently active one wins.
+//
+// It is how dtc inside tmux finds the terminal that displays it: the pane's own
+// environment is tmux's, while the tmux client was started by the terminal and
+// still carries the terminal's variables.
+func ClientPID() int {
+	sess, ok := CurrentSession()
+	if !ok {
+		return 0
+	}
+	out, err := run("list-clients", "-F", strings.Join([]string{
+		"#{client_session}", "#{client_pid}", "#{client_activity}",
+	}, sep))
+	if err != nil {
+		return 0
+	}
+	out = strings.ReplaceAll(out, `\037`, sep)
+	best, bestAct := 0, int64(-1)
+	for _, line := range strings.Split(strings.TrimRight(out, "\n"), "\n") {
+		f := strings.Split(line, sep)
+		if len(f) < 3 || f[0] != sess {
+			continue
+		}
+		pid, err := strconv.Atoi(f[1])
+		if err != nil || pid <= 0 {
+			continue
+		}
+		var act int64
+		fmt.Sscanf(f[2], "%d", &act)
+		if act > bestAct {
+			best, bestAct = pid, act
+		}
+	}
+	return best
 }
 
 // CurrentWindowID returns the id (e.g. "@3") of the tmux window this process

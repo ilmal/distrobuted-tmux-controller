@@ -22,6 +22,7 @@ import (
 	"github.com/ilmal/distrobuted-tmux-controller/internal/client"
 	"github.com/ilmal/distrobuted-tmux-controller/internal/colors"
 	"github.com/ilmal/distrobuted-tmux-controller/internal/config"
+	"github.com/ilmal/distrobuted-tmux-controller/internal/ghostty"
 	"github.com/ilmal/distrobuted-tmux-controller/internal/model"
 	"github.com/ilmal/distrobuted-tmux-controller/internal/tmux"
 )
@@ -247,40 +248,57 @@ func New(cfg *config.Config) Model {
 	}
 }
 
-// Extended-key reporting, so Ctrl+Enter stops sharing a byte with Enter and
-// arrives as its own sequence:
+// Extended-key setup, so Ctrl+Enter stops sharing a byte with Enter and
+// arrives as its own sequence — inside tmux only:
 //   - inside tmux: \x1b[>4;2m (xterm modifyOtherKeys=2) — what tmux recognizes
 //     as the pane application's request; it then forwards Ctrl+Enter as CSI-u.
 //     tmux translates every other key back to its legacy form, so the rest of
 //     the dashboard is unaffected (verified: Ctrl+C arrives as 0x03).
-//   - bare terminal: \x1b[>1u (Kitty keyboard protocol, disambiguate flag only)
-//     — Ctrl+Enter arrives as CSI-u while Ctrl+C, Esc and everything else keep
-//     their legacy bytes. Do NOT add modifyOtherKeys here: on a bare surface
-//     nothing translates it back and modifier keys break.
+//   - bare terminal: nothing is requested. Ghostty already sends Ctrl+Enter as
+//     \x1b[27;5;13~ in its legacy encoding; pushing the Kitty keyboard protocol
+//     here (\x1b[>1u) made Ghostty 1.3.1 fold the Num Lock / Caps Lock bits
+//     into the modifier number — with Num Lock on, every arrow arrived as
+//     \x1b[1;129B and Ctrl+Enter as \x1b[13;133u, which bubbletea cannot parse,
+//     so the whole dashboard stopped moving. Legacy encoding strips lock bits.
 //
-// Both are popped on exit — and popped around every exec (attach): a child
-// handed the tty (a remote tmux client running inside its own session) must
-// see a legacy terminal, or its tmux mangles the encoded keys.
+// The request is popped on exit — and popped around every exec (attach): a
+// child handed the tty (a remote tmux client running inside its own session)
+// must see a legacy terminal, or its tmux mangles the encoded keys.
 func extendedKeyEnable() string {
 	if os.Getenv("TMUX") != "" {
 		return "\x1b[>4;2m"
 	}
-	return "\x1b[>1u"
+	return ""
 }
 
 const disableExtendedKeys = "\x1b[>4m\x1b[<u"
 
+func stdoutIsTTY() bool {
+	fi, err := os.Stdout.Stat()
+	return err == nil && fi.Mode()&os.ModeCharDevice != 0
+}
+
 func extendedKeysCmd() tea.Cmd {
 	return func() tea.Msg {
-		fmt.Fprint(os.Stdout, extendedKeyEnable())
+		if stdoutIsTTY() {
+			fmt.Fprint(os.Stdout, extendedKeyEnable())
+		}
 		return nil
 	}
 }
 
 func Run(cfg *config.Config) error {
+	if stdoutIsTTY() {
+		// Reset modes a previous dtc may have left on this surface (it pops the
+		// Kitty flag stack): a push that never got popped outlives the process and
+		// keeps the surface in Kitty mode, where Num Lock breaks every key.
+		fmt.Fprint(os.Stdout, disableExtendedKeys)
+	}
 	p := tea.NewProgram(New(cfg), tea.WithAltScreen())
 	_, err := p.Run()
-	fmt.Fprint(os.Stdout, disableExtendedKeys)
+	if stdoutIsTTY() {
+		fmt.Fprint(os.Stdout, disableExtendedKeys)
+	}
 	return err
 }
 
@@ -1220,20 +1238,62 @@ func (m Model) openGroupCmd(group string) tea.Cmd {
 	}
 }
 
-// openTabCmd opens the selected session as a new window (tab) immediately to
-// the right of the window dtc is running in, attached — one tab for one
-// session, so you can start sessions from the dashboard without leaving it.
+// ghosttyHost locates the Ghostty window displaying dtc, if any: the process's
+// own environment on a bare Ghostty surface, or the tmux client's environment
+// when dtc runs inside tmux (a pane inherits tmux's environment, not the
+// terminal's — the tmux client is the process Ghostty actually spawned).
+func ghosttyHost() (ghostty.Host, bool) {
+	if os.Getenv("TMUX") != "" {
+		if pid := tmux.ClientPID(); pid > 0 {
+			return ghostty.FromPID(pid)
+		}
+		return ghostty.Host{}, false
+	}
+	return ghostty.FromEnv(os.Environ())
+}
+
+// openTabCmd opens the selected session in a new tab immediately to the right
+// of the one dtc is running in, attached — one tab for one session, so you can
+// start sessions from the dashboard without leaving it.
+//
+// In Ghostty the tab is a real terminal tab (or window on Ghostty 1.3, whose
+// CLI has no +new-tab): the command is `dtc attach <name> --host <host>`
+// followed by a shell so the tab stays open after you detach. That matters on a
+// machine whose every Ghostty window is its own tmux session — a tmux window
+// opened from inside dtc would be a hidden window of that session, not a tab
+// you can see. In any other terminal, inside tmux, the tab is a tmux window to
+// the right of dtc's own, as before.
 //
 // Unlike openGroupCmd (which opens a whole color group and records it as a
 // cluster), a single tab is not a named group and is not recorded: it is the
-// same act as `enter`, but planted in a neighbouring window instead of taking
+// same act as `enter`, but planted in a neighbouring tab instead of taking
 // over the terminal.
 func (m Model) openTabCmd(r row) tea.Cmd {
 	tabs := m.tabsFor([]row{r})
 	into, inside := tmux.CurrentSession()
+	title := r.def.Title(r.Name)
+	if !m.cfg.IsLocal(r.Host) {
+		title += " · " + r.Host
+	}
+	name, host := r.Name, r.Host
+	openGhosttyTab := func(gh ghostty.Host) tea.Msg {
+		cmdline := "dtc attach " + tmux.Quote(name) + " --host " + tmux.Quote(host) + "; exec bash"
+		kind, err := ghostty.OpenTab(gh, title, "bash", "-lc", cmdline)
+		if err != nil {
+			return actionMsg{err: err}
+		}
+		return actionMsg{note: "opened " + name + " in a new Ghostty " + kind}
+	}
 	return func() tea.Msg {
+		gh, isGhostty := ghosttyHost()
+		if isGhostty && ghostty.Available() {
+			return openGhosttyTab(gh)
+		}
 		if !inside {
-			return actionMsg{err: fmt.Errorf("not inside tmux: run dtc in a tmux pane to open %s in a tab", r.Name)}
+			if isGhostty {
+				return actionMsg{err: fmt.Errorf("ghostty CLI not on PATH: cannot open a tab from this Ghostty window")}
+			}
+			return actionMsg{err: fmt.Errorf("not inside tmux: run dtc in a tmux pane or a Ghostty window to open %s in a tab", name)}
 		}
 		anchor, err := tmux.CurrentWindowID()
 		if err != nil {
@@ -1243,7 +1303,7 @@ func (m Model) openTabCmd(r row) tea.Cmd {
 		if opened == 0 && firstErr != nil {
 			return actionMsg{err: firstErr}
 		}
-		return actionMsg{note: "opened " + r.Name + " in a new tab"}
+		return actionMsg{note: "opened " + name + " in a new tab"}
 	}
 }
 
@@ -2307,8 +2367,9 @@ func (m Model) viewHelp() string {
 		head("navigation"),
 		"  j/k or ↑/↓     move           g/G  top/bottom    pgup/pgdn  page",
 		"  enter          attach (local, or ssh to the owning host)",
-		"  ctrl+enter     open the selected session in a new tab to the right",
-		"                 (needs a terminal+tmux that forward extended keys)",
+		"  ctrl+enter     open the selected session in a new Ghostty tab/window",
+		"                 (falls back to a new tmux window; ghostty needs",
+		"                  `keybind = ctrl+enter=unbind` in its config)",
 		"",
 		head("view"),
 		"  ⇥ / ⇧⇥         next / previous host tab (0 = all hosts)",

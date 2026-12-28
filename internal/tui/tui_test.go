@@ -1,10 +1,12 @@
 package tui
 
 import (
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -14,6 +16,7 @@ import (
 
 	"github.com/ilmal/distrobuted-tmux-controller/internal/colors"
 	"github.com/ilmal/distrobuted-tmux-controller/internal/config"
+	"github.com/ilmal/distrobuted-tmux-controller/internal/ghostty"
 	"github.com/ilmal/distrobuted-tmux-controller/internal/model"
 )
 
@@ -28,11 +31,13 @@ func fakeTmux(t *testing.T) string {
 	dir := t.TempDir()
 	log := filepath.Join(dir, "argv")
 	count := filepath.Join(dir, "count")
+	clients := filepath.Join(dir, "clients")
 	script := "#!/bin/sh\n" +
 		"if [ \"$1\" = display-message ]; then\n" +
 		"  case \"$*\" in *'#{window_id}'*) echo '@7';; *) echo uitest;; esac\n" +
 		"  exit 0\n" +
 		"fi\n" +
+		"if [ \"$1\" = list-clients ]; then cat " + clients + " 2>/dev/null; exit 0; fi\n" +
 		"printf '%s\\n' \"$@\" >> " + log + "\n" +
 		"n=$(cat " + count + " 2>/dev/null || echo 0); n=$((n + 1)); echo $n > " + count + "\n" +
 		"printf '@%s\\n' \"$n\"\n"
@@ -41,6 +46,61 @@ func fakeTmux(t *testing.T) string {
 	}
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	return log
+}
+
+// fakeClient makes fakeTmux report a tmux client attached to session uitest
+// with the given pid and activity time.
+func fakeClient(t *testing.T, logFor string, pid int, activity int64) {
+	t.Helper()
+	line := fmt.Sprintf("uitest\x1f%d\x1f%d\n", pid, activity)
+	if err := os.WriteFile(filepath.Join(filepath.Dir(logFor), "clients"), []byte(line), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// ghosttyClient spawns a stand-in tmux client process carrying the environment
+// of a process Ghostty started (TERM_PROGRAM=ghostty, a surface id). It stands
+// in for what /proc/<client pid>/environ holds in real life.
+func ghosttyClient(t *testing.T, surfaceID string) int {
+	t.Helper()
+	cmd := exec.Command("sleep", "30")
+	cmd.Env = append(os.Environ(), "TERM_PROGRAM=ghostty", "GHOSTTY_SURFACE_ID="+surfaceID, "DISPLAY=:42")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cmd.Process.Kill(); _, _ = cmd.Process.Wait() })
+	return cmd.Process.Pid
+}
+
+// clearGhosttyEnv makes the test process look like a non-Ghostty terminal.
+func clearGhosttyEnv(t *testing.T) {
+	t.Helper()
+	t.Setenv("TERM_PROGRAM", "xterm")
+	t.Setenv("GHOSTTY_RESOURCES_DIR", "")
+	t.Setenv("GHOSTTY_SURFACE_ID", "")
+}
+
+// fakeGhosttyCLI puts a stand-in ghostty on PATH that knows +new-tab.
+func fakeGhosttyCLI(t *testing.T, help string) (argvFile, envFile string) {
+	t.Helper()
+	ghostty.ResetProbe()
+	t.Cleanup(ghostty.ResetProbe)
+	dir := t.TempDir()
+	argvFile = filepath.Join(dir, "argv")
+	envFile = filepath.Join(dir, "env")
+	helpFile := filepath.Join(dir, "help")
+	if err := os.WriteFile(helpFile, []byte(help), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	script := "#!/bin/sh\n" +
+		"if [ \"$1\" = \"+help\" ]; then cat " + helpFile + "; exit 0; fi\n" +
+		"printf '%s\\n' \"$@\" > " + argvFile + "\n" +
+		"env > " + envFile + "\n"
+	if err := os.WriteFile(filepath.Join(dir, "ghostty"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	return argvFile, envFile
 }
 
 func recorded(t *testing.T, log string) string {
@@ -67,12 +127,12 @@ func testModel() *Model {
 	cfg := &config.Config{
 		Hostname: "node1",
 		Hosts: map[string]config.HostCfg{
-			"node1":    {},
-			"web":   {SSH: "web"},
+			"node1":  {},
+			"web":    {SSH: "web"},
 			"laptop": {SSH: "laptop"},
 		},
 	}
-	m := &Model{cfg: cfg, confirmRow: -1, mode:       viewColors, palette: colors.DefaultPalette()}
+	m := &Model{cfg: cfg, confirmRow: -1, mode: viewColors, palette: colors.DefaultPalette()}
 	now := time.Now()
 	m.fleet = []model.Host{
 		{Name: "node1", LastSeen: now, Sessions: []model.Session{
@@ -971,6 +1031,7 @@ func TestIsCtrlEnterMatchesTheCSIuSequence(t *testing.T) {
 func TestCtrlEnterOpensSelectedSessionInANewTabToTheRight(t *testing.T) {
 	log := fakeTmux(t)
 	t.Setenv("TMUX", "/tmp/probe.sock,4242,0")
+	clearGhosttyEnv(t)
 
 	m := testModel()
 	// Cursor on alpha (first row), then Ctrl+Enter in the list view.
@@ -1009,6 +1070,7 @@ func TestCtrlEnterOpensSelectedSessionInANewTabToTheRight(t *testing.T) {
 func TestCtrlEnterOutsideTmuxExplainsItself(t *testing.T) {
 	fakeTmux(t)
 	t.Setenv("TMUX", "")
+	clearGhosttyEnv(t)
 
 	_, cmd := testModel().Update(rawCSI("\x1b[13;5u"))
 	if cmd == nil {
@@ -1021,6 +1083,217 @@ func TestCtrlEnterOutsideTmuxExplainsItself(t *testing.T) {
 	if msg.err == nil || !strings.Contains(msg.err.Error(), "tmux") {
 		t.Fatalf("want a message about needing tmux, got %v", msg.err)
 	}
+}
+
+// On a bare Ghostty surface Ctrl+Enter must open a REAL Ghostty tab — not a
+// tmux window, and not an error for "not inside tmux". The tab runs
+// `dtc attach <name> --host <host>` so it lands on the right session even when
+// the hub is unreachable, and a shell keeps it open after detaching.
+func TestCtrlEnterOnBareGhosttyOpensARealGhosttyTab(t *testing.T) {
+	fakeTmux(t)
+	t.Setenv("TMUX", "")
+	t.Setenv("TERM_PROGRAM", "ghostty")
+	t.Setenv("GHOSTTY_RESOURCES_DIR", "/usr/share/ghostty")
+	t.Setenv("GHOSTTY_SURFACE_ID", "0x5b6092225cbce8f7")
+	t.Setenv("DISPLAY", ":0")
+	argvFile, envFile := fakeGhosttyCLI(t, "Available actions:\n  +new-tab\n")
+
+	m := testModel()
+	_, cmd := m.Update(rawCSI("\x1b[27;5;13~")) // Ghostty's legacy Ctrl+Enter
+	if cmd == nil {
+		t.Fatal("Ctrl+Enter produced no command")
+	}
+	msg, ok := cmd().(actionMsg)
+	if !ok {
+		t.Fatalf("expected an actionMsg, got %T", msg)
+	}
+	if msg.err != nil {
+		t.Fatalf("unexpected error: %v", msg.err)
+	}
+	if !strings.Contains(msg.note, "alpha") || !strings.Contains(msg.note, "Ghostty tab") {
+		t.Errorf("note should say a Ghostty tab opened: %q", msg.note)
+	}
+	argv := strings.Split(strings.TrimRight(string(mustReadFile(t, argvFile)), "\n"), "\n")
+	joined := strings.Join(argv, " ")
+	for _, want := range []string{
+		"+new-tab",
+		"--surface-id=0x5b6092225cbce8f7",
+		"-e bash -lc",
+		"dtc attach alpha --host node1; exec bash",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("ghostty argv missing %q:\n%s", want, joined)
+		}
+	}
+	env := string(mustReadFile(t, envFile))
+	if !strings.Contains(env, "GHOSTTY_SURFACE_ID=0x5b6092225cbce8f7") || !strings.Contains(env, "DISPLAY=:0") {
+		t.Errorf("ghostty CLI env should carry the surface's variables:\n%s", env)
+	}
+}
+
+// Inside tmux under Ghostty, the pane's own env is tmux's (TERM_PROGRAM=tmux):
+// the Ghostty identity must come from the tmux CLIENT process, and the tab must
+// target THAT client's surface — the stale GHOSTTY_SURFACE_ID the tmux server
+// inherited belongs to whatever window happened to start it.
+func TestCtrlEnterInsideTmuxUnderGhosttyUsesTheClientsSurface(t *testing.T) {
+	log := fakeTmux(t)
+	t.Setenv("TMUX", "/tmp/probe.sock,4242,0")
+	t.Setenv("TERM_PROGRAM", "tmux")
+	t.Setenv("GHOSTTY_RESOURCES_DIR", "")
+	t.Setenv("GHOSTTY_SURFACE_ID", "0xdeadbeefdeadbeef") // stale, inherited from the tmux server
+	argvFile, envFile := fakeGhosttyCLI(t, "Available actions:\n  +new-tab\n")
+
+	pid := ghosttyClient(t, "0x1111222233334444")
+	fakeClient(t, log, pid, 100)
+
+	m := testModel()
+	_, cmd := m.Update(rawCSI("\x1b[13;5u"))
+	if cmd == nil {
+		t.Fatal("Ctrl+Enter produced no command")
+	}
+	msg, ok := cmd().(actionMsg)
+	if !ok {
+		t.Fatalf("expected an actionMsg, got %T", msg)
+	}
+	if msg.err != nil {
+		t.Fatalf("unexpected error: %v", msg.err)
+	}
+	argv := strings.Join(strings.Split(strings.TrimRight(string(mustReadFile(t, argvFile)), "\n"), "\n"), " ")
+	if !strings.Contains(argv, "--surface-id=0x1111222233334444") {
+		t.Errorf("tab must target the tmux client's surface, got:\n%s", argv)
+	}
+	if strings.Contains(argv, "0xdeadbeefdeadbeef") {
+		t.Errorf("stale server surface id leaked into argv:\n%s", argv)
+	}
+	env := string(mustReadFile(t, envFile))
+	if !strings.Contains(env, "GHOSTTY_SURFACE_ID=0x1111222233334444") {
+		t.Errorf("env should carry the client's surface id:\n%s", env)
+	}
+	if strings.Count(env, "GHOSTTY_SURFACE_ID=") != 1 {
+		t.Errorf("surface id appears more than once:\n%s", env)
+	}
+	// tmux may legitimately never have been called; only a call that opened a
+	// window would be a bug here.
+	if got, err := os.ReadFile(log); err == nil && strings.Contains(string(got), "new-window") {
+		t.Errorf("a tmux window must not be opened in addition to the Ghostty tab:\n%s", got)
+	}
+}
+
+// A Ghostty that has no +new-tab (1.3.x) still gets a new terminal window
+// running the attach command — never a hidden tmux window.
+func TestCtrlEnterOnGhostty13OpensAWindow(t *testing.T) {
+	fakeTmux(t)
+	t.Setenv("TMUX", "")
+	t.Setenv("TERM_PROGRAM", "ghostty")
+	t.Setenv("GHOSTTY_RESOURCES_DIR", "/usr/share/ghostty")
+	argvFile, _ := fakeGhosttyCLI(t, "Available actions:\n  +new-window\n")
+
+	m := testModel()
+	_, cmd := m.Update(rawCSI("\x1b[27;5;13~"))
+	if cmd == nil {
+		t.Fatal("Ctrl+Enter produced no command")
+	}
+	msg, ok := cmd().(actionMsg)
+	if !ok {
+		t.Fatalf("expected an actionMsg, got %T", msg)
+	}
+	if msg.err != nil {
+		t.Fatalf("unexpected error: %v", msg.err)
+	}
+	if !strings.Contains(msg.note, "Ghostty window") {
+		t.Errorf("note should say a Ghostty window opened: %q", msg.note)
+	}
+	argv := strings.Split(strings.TrimRight(string(mustReadFile(t, argvFile)), "\n"), "\n")
+	if len(argv) == 0 || argv[0] != "+new-window" {
+		t.Fatalf("argv = %v, want +new-window first", argv)
+	}
+	for _, a := range argv {
+		if strings.HasPrefix(a, "--surface-id") {
+			t.Errorf("+new-window does not take --surface-id: %v", argv)
+		}
+	}
+}
+
+// Inside tmux, a Ghostty host whose CLI is not on PATH (macOS without the
+// symlink, a stripped container) must not dead-end: the tmux window still opens.
+func TestCtrlEnterInsideTmuxWithoutGhosttyCLIFallsBackToATmuxWindow(t *testing.T) {
+	log := fakeTmux(t)
+	ghostty.ResetProbe()
+	t.Cleanup(ghostty.ResetProbe)
+	t.Setenv("TMUX", "/tmp/probe.sock,4242,0")
+	t.Setenv("TERM_PROGRAM", "tmux")
+	t.Setenv("GHOSTTY_SURFACE_ID", "0xdeadbeefdeadbeef") // stale, inherited from the tmux server
+
+	pid := ghosttyClient(t, "0x1111222233334444")
+	fakeClient(t, log, pid, 100)
+	// Only the fake tmux on PATH: ghostty cannot be found.
+	t.Setenv("PATH", filepath.Dir(log))
+
+	m := testModel()
+	_, cmd := m.Update(rawCSI("\x1b[13;5u"))
+	if cmd == nil {
+		t.Fatal("Ctrl+Enter produced no command")
+	}
+	msg, ok := cmd().(actionMsg)
+	if !ok {
+		t.Fatalf("expected an actionMsg, got %T", msg)
+	}
+	if msg.err != nil {
+		t.Fatalf("expected the tmux fallback, got error: %v", msg.err)
+	}
+	if !strings.Contains(msg.note, "opened alpha in a new tab") {
+		t.Errorf("note = %q, want the tmux-window note", msg.note)
+	}
+	if got := recorded(t, log); !strings.Contains(got, "new-window") {
+		t.Errorf("tmux should have opened a window, got:\n%s", got)
+	}
+}
+
+// On a bare Ghostty surface with no ghostty CLI there is nothing to fall back
+// to — the error must say exactly that instead of the generic tmux message.
+func TestCtrlEnterOnBareGhosttyWithoutCLIExplainsItself(t *testing.T) {
+	ghostty.ResetProbe()
+	t.Cleanup(ghostty.ResetProbe)
+	t.Setenv("TMUX", "")
+	t.Setenv("TERM_PROGRAM", "ghostty")
+	t.Setenv("GHOSTTY_RESOURCES_DIR", "/usr/share/ghostty")
+	t.Setenv("PATH", t.TempDir())
+
+	m := testModel()
+	_, cmd := m.Update(rawCSI("\x1b[27;5;13~"))
+	if cmd == nil {
+		t.Fatal("Ctrl+Enter produced no command")
+	}
+	msg, ok := cmd().(actionMsg)
+	if !ok {
+		t.Fatalf("expected an actionMsg, got %T", msg)
+	}
+	if msg.err == nil || !strings.Contains(msg.err.Error(), "ghostty CLI not on PATH") {
+		t.Errorf("err = %v, want the ghostty-CLI-not-on-PATH message", msg.err)
+	}
+}
+
+// The keyboard request: inside tmux dtc asks for modifyOtherKeys=2; on a bare
+// terminal it asks for NOTHING — pushing the Kitty protocol there made Ghostty
+// 1.3.1 encode Num Lock into every key and the dashboard stopped moving.
+func TestExtendedKeyRequestOnlyInsideTmux(t *testing.T) {
+	t.Setenv("TMUX", "/tmp/probe.sock,4242,0")
+	if got := extendedKeyEnable(); got != "\x1b[>4;2m" {
+		t.Errorf("inside tmux extendedKeyEnable() = %q, want modifyOtherKeys=2", got)
+	}
+	t.Setenv("TMUX", "")
+	if got := extendedKeyEnable(); got != "" {
+		t.Errorf("bare terminal must request no extended keys, got %q", got)
+	}
+}
+
+func mustReadFile(t *testing.T, path string) []byte {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
 }
 
 // Pressing a sort key in the colors view (the default) used to set m.sort but

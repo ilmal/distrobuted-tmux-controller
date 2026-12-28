@@ -115,7 +115,7 @@ manual order you control, a live pane preview, and one-key attach.
 | | |
 |---|---|
 | `enter` | attach (local tmux, or ssh + `tmux new-session -A`) |
-| `ctrl+enter` | open the selected session as a new tab, immediately to the right of this one (needs a terminal + tmux that forward extended keys) |
+| `ctrl+enter` | open the selected session in a new **Ghostty tab or window** (tab on Ghostty ≥1.2 via `+new-tab`, window on 1.1–1.3 via `+new-window`); outside Ghostty it falls back to a new tmux window. Ghostty must not eat the key: put `keybind = ctrl+enter=unbind` in `~/.config/ghostty/config` (Ghostty binds Ctrl+Enter to fullscreen by default). Finding the hosting surface reads the environment of dtc's own process — or, inside tmux, of the tmux client (`/proc`, Linux) — so on other OSes inside tmux it degrades to the tmux window. |
 | `→` / `←` | live pane preview (3000 lines, scrollable) / back |
 | `c` / `t` / `r` | set color / tag / rename (applies on the owning host) |
 | `n` / `K` | new session on any host / kill (with confirm) |
@@ -162,8 +162,9 @@ escape sequence, so dtc puts the colour in the tab *title* as an emoji via
 `set-titles` — the tab reads e.g. `🔴 proj`.
 
 CLI: `dtc ls [--sort color|host|activity|created|name|cluster]`,
-`dtc attach NAME`, `dtc new NAME --host H` (`dtc n H NAME`), `dtc mirror NAME`,
-`dtc clusters`, `dtc kill NAME`, `dtc color NAME <color|none>`.
+`dtc attach NAME [--host H]` (`--print` shows the command instead of running
+it, `--host H` skips the hub lookup), `dtc new NAME --host H` (`dtc n H NAME`),
+`dtc mirror NAME`, `dtc clusters`, `dtc kill NAME`, `dtc color NAME <color|none>`.
 
 ## API
 

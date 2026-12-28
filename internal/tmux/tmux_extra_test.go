@@ -13,13 +13,13 @@ func TestQuote(t *testing.T) {
 	cases := []struct{ in, want string }{
 		{"probe-a", "probe-a"},
 		{"web", "web"},
-		{"a_b.c:d@e/f=g", "a_b.c:d@e/f=g"},   // every allowed punctuation char
+		{"a_b.c:d@e/f=g", "a_b.c:d@e/f=g"}, // every allowed punctuation char
 		{"", "''"},
-		{"a b", "'a b'"},                      // space
-		{"a;rm -rf x", "'a;rm -rf x'"},        // shell metacharacters
-		{"$(whoami)", "'$(whoami)'"},          // command substitution
-		{"a`id`b", "'a`id`b'"},                // backticks
-		{"it's", `'it'\''s'`},                 // embedded single quote escaped
+		{"a b", "'a b'"},               // space
+		{"a;rm -rf x", "'a;rm -rf x'"}, // shell metacharacters
+		{"$(whoami)", "'$(whoami)'"},   // command substitution
+		{"a`id`b", "'a`id`b'"},         // backticks
+		{"it's", `'it'\''s'`},          // embedded single quote escaped
 		{"x\ny", "'x\ny'"},
 	}
 	for _, c := range cases {
@@ -88,5 +88,85 @@ func TestListSkipsMalformedLines(t *testing.T) {
 	}
 	if len(sessions) != 1 || sessions[0].Name != "ok" {
 		t.Errorf("sessions = %+v, want just the good row", sessions)
+	}
+}
+
+// fakeTmuxScript puts a stand-in tmux on PATH running script (a /bin/sh body).
+func fakeTmuxScript(t *testing.T, script string) {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "tmux"), []byte("#!/bin/sh\n"+script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+}
+
+// ClientPID picks the most recently active client attached to THIS session:
+// the one that most likely hosts dtc's pane, ignoring other sessions' clients.
+func TestClientPIDPicksMostRecentClientOfThisSession(t *testing.T) {
+	t.Setenv("TMUX", "/tmp/probe.sock,4242,0")
+	fakeTmuxScript(t, `
+if [ "$1" = display-message ]; then echo mine; exit 0; fi
+if [ "$1" = list-clients ]; then
+  printf 'mine\037100\03750\nother\037200\03799\nmine\037300\03770\nmine\037400\03760\n'
+  exit 0
+fi
+`)
+	if got := ClientPID(); got != 300 {
+		t.Errorf("ClientPID() = %d, want 300 (most recent mine)", got)
+	}
+}
+
+// tmux >= 3.3 escapes the 0x1f separator as literal \037 in format output.
+func TestClientPIDHandlesEscapedSeparator(t *testing.T) {
+	t.Setenv("TMUX", "/tmp/probe.sock,4242,0")
+	fakeTmuxScript(t, `
+if [ "$1" = display-message ]; then echo mine; exit 0; fi
+if [ "$1" = list-clients ]; then printf 'mine\\037777\\03710\n'; exit 0; fi
+`)
+	if got := ClientPID(); got != 777 {
+		t.Errorf("ClientPID() = %d, want 777", got)
+	}
+}
+
+func TestClientPIDZeroWhenNoClientOrNotInTmux(t *testing.T) {
+	t.Setenv("TMUX", "")
+	if got := ClientPID(); got != 0 {
+		t.Errorf("ClientPID() outside tmux = %d, want 0", got)
+	}
+	t.Setenv("TMUX", "/tmp/probe.sock,4242,0")
+	fakeTmuxScript(t, `
+if [ "$1" = display-message ]; then echo mine; exit 0; fi
+exit 0
+`)
+	if got := ClientPID(); got != 0 {
+		t.Errorf("ClientPID() with no clients = %d, want 0", got)
+	}
+}
+
+// CurrentSession must target $TMUX_PANE: without -t, display-message answers
+// for the client's CURRENT window — another session when dtc sits in a
+// background window.
+func TestCurrentSessionTargetsThePane(t *testing.T) {
+	t.Setenv("TMUX", "/tmp/probe.sock,4242,0")
+	t.Setenv("TMUX_PANE", "%9")
+	fakeTmuxScript(t, `
+if [ "$1" = display-message ]; then
+  case "$*" in *'-t %9'*) echo right;; *) echo wrong;; esac
+  exit 0
+fi
+`)
+	if got, ok := CurrentSession(); !ok || got != "right" {
+		t.Errorf("CurrentSession() = %q, %v; want right, true", got, ok)
+	}
+	t.Setenv("TMUX_PANE", "")
+	fakeTmuxScript(t, `
+if [ "$1" = display-message ]; then
+  case "$*" in *' -t '*) echo wrong;; *) echo plain;; esac
+  exit 0
+fi
+`)
+	if got, ok := CurrentSession(); !ok || got != "plain" {
+		t.Errorf("CurrentSession() without TMUX_PANE = %q, %v; want plain, true", got, ok)
 	}
 }
